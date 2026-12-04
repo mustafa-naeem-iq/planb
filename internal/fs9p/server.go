@@ -1,0 +1,454 @@
+package fs9p
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sort"
+	"strings"
+	"time"
+
+	"planb/internal/box"
+	"planb/internal/budget"
+)
+
+type nodeKind int
+
+const (
+	kindBoxDir nodeKind = iota
+	kindCtlFile
+	kindStatusFile
+	kindLimitsDir
+	kindLimitMemFile
+	kindLimitCPUFile
+	kindLimitAvailFile
+	kindChildrenDir
+	kindSrvDir
+	kindSrvFile
+)
+
+type vnode struct {
+	kind    nodeKind
+	box     *box.Box
+	svcName string
+	name    string
+	parent  *vnode
+}
+
+func (n *vnode) isDir() bool {
+	switch n.kind {
+	case kindBoxDir, kindLimitsDir, kindChildrenDir, kindSrvDir:
+		return true
+	default:
+		return false
+	}
+}
+
+func (n *vnode) qid() Qid {
+	qt := uint8(QTFILE)
+	if n.isDir() {
+		qt = QTDIR
+	}
+	key := fmt.Sprintf("%s:%d:%s:%s", n.box.Path(), n.kind, n.name, n.svcName)
+	return Qid{Type: qt, Vers: 0, Path: qidPath(key)}
+}
+
+func (n *vnode) readBytes() []byte {
+	switch n.kind {
+	case kindCtlFile:
+		return []byte("commands: spawn <name> mem=<size> cpu=<quota> [rootfs=<path>] [cmd=<...>] | limit [mem=<size>] [cpu=<quota>] | kill\n")
+	case kindStatusFile:
+		return []byte(n.box.Status())
+	case kindLimitMemFile:
+		return []byte(budget.FormatMemory(n.box.Budget().MemoryBytes) + "\n")
+	case kindLimitCPUFile:
+		return []byte(budget.FormatCPU(n.box.Budget().CPUMilli) + "\n")
+	case kindLimitAvailFile:
+		a := n.box.Available()
+		return []byte(fmt.Sprintf("mem=%s\ncpu=%s\n", budget.FormatMemory(a.MemoryBytes), budget.FormatCPU(a.CPUMilli)))
+	case kindSrvFile:
+		svcs := n.box.Services()
+		return []byte(svcs[n.svcName] + "\n")
+	default:
+		return nil
+	}
+}
+
+func (n *vnode) writeBytes(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	switch n.kind {
+	case kindCtlFile:
+		_, err := n.box.ExecCtl(text)
+		return err
+	case kindLimitMemFile:
+		mem, err := budget.ParseMemory(text)
+		if err != nil {
+			return err
+		}
+		cur := n.box.Budget()
+		cur.MemoryBytes = mem
+		return n.box.UpdateBudget(cur)
+	case kindLimitCPUFile:
+		cpu, err := budget.ParseCPU(text)
+		if err != nil {
+			return err
+		}
+		cur := n.box.Budget()
+		cur.CPUMilli = cpu
+		return n.box.UpdateBudget(cur)
+	default:
+		return errors.New("permission denied: read-only file")
+	}
+}
+
+func (n *vnode) stat() Stat {
+	now := uint32(time.Now().Unix())
+	mode := uint32(0444)
+	var length uint64
+	if n.isDir() {
+		mode = DMDIR | 0555
+	} else {
+		switch n.kind {
+		case kindCtlFile, kindLimitMemFile, kindLimitCPUFile:
+			mode = 0666
+		}
+		length = uint64(len(n.readBytes()))
+	}
+	name := n.name
+	if name == "" {
+		name = "/"
+	}
+	return Stat{
+		Qid:    n.qid(),
+		Mode:   mode,
+		Atime:  now,
+		Mtime:  now,
+		Length: length,
+		Name:   name,
+		UID:    "planb",
+		GID:    "planb",
+		MUID:   "planb",
+	}
+}
+
+func (n *vnode) children() []*vnode {
+	switch n.kind {
+	case kindBoxDir:
+		return []*vnode{
+			{kind: kindChildrenDir, box: n.box, name: "children", parent: n},
+			{kind: kindCtlFile, box: n.box, name: "ctl", parent: n},
+			{kind: kindLimitsDir, box: n.box, name: "limits", parent: n},
+			{kind: kindSrvDir, box: n.box, name: "srv", parent: n},
+			{kind: kindStatusFile, box: n.box, name: "status", parent: n},
+		}
+	case kindLimitsDir:
+		return []*vnode{
+			{kind: kindLimitAvailFile, box: n.box, name: "available", parent: n},
+			{kind: kindLimitCPUFile, box: n.box, name: "cpu", parent: n},
+			{kind: kindLimitMemFile, box: n.box, name: "memory", parent: n},
+		}
+	case kindChildrenDir:
+		kids := n.box.Children()
+		out := make([]*vnode, 0, len(kids))
+		for _, c := range kids {
+			out = append(out, &vnode{kind: kindBoxDir, box: c, name: c.Name(), parent: n})
+		}
+		return out
+	case kindSrvDir:
+		svcs := n.box.Services()
+		names := make([]string, 0, len(svcs))
+		for k := range svcs {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		out := make([]*vnode, 0, len(names))
+		for _, name := range names {
+			out = append(out, &vnode{kind: kindSrvFile, box: n.box, svcName: name, name: name, parent: n})
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (n *vnode) walkOne(elem string) (*vnode, bool) {
+	if elem == "." || elem == "" {
+		return n, true
+	}
+	if elem == ".." {
+		if n.parent != nil {
+			return n.parent, true
+		}
+		return n, true
+	}
+	for _, c := range n.children() {
+		if c.name == elem {
+			return c, true
+		}
+	}
+	return nil, false
+}
+
+// Server serves a recursive Box tree over the 9P2000 wire protocol.
+type Server struct {
+	root *box.Box
+}
+
+func NewServer(root *box.Box) *Server {
+	return &Server{root: root}
+}
+
+// Serve accepts incoming 9P2000 connections on a net.Listener (Unix socket or TCP).
+func (s *Server) Serve(ln net.Listener) error {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		go s.ServeConn(conn)
+	}
+}
+
+// ServeConn handles a single 9P2000 client session until EOF or transport error.
+func (s *Server) ServeConn(conn net.Conn) {
+	defer conn.Close()
+
+	msize := uint32(DefaultMsize)
+	fids := make(map[uint32]*vnode)
+	dirSnapshots := make(map[uint32][]byte)
+
+	sendError := func(tag uint16, err error) error {
+		var e enc
+		e.str(err.Error())
+		return writeFrame(conn, Rerror, tag, e.buf)
+	}
+
+	for {
+		fr, err := readFrame(conn, msize)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			return
+		}
+
+		d := dec{b: fr.payload}
+		switch fr.msgType {
+		case Tversion:
+			reqMsize := d.u32()
+			ver := d.str()
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			if reqMsize < msize && reqMsize >= 4096 {
+				msize = reqMsize
+			}
+			respVer := "unknown"
+			if strings.HasPrefix(ver, "9P2000") {
+				respVer = ProtocolVersion
+			}
+			// Tversion resets all active fids per 9P2000 spec.
+			fids = make(map[uint32]*vnode)
+			dirSnapshots = make(map[uint32][]byte)
+			var e enc
+			e.u32(msize)
+			e.str(respVer)
+			if err := writeFrame(conn, Rversion, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Tattach:
+			fid := d.u32()
+			_ = d.u32() // afid
+			_ = d.str() // uname
+			_ = d.str() // aname
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			rootNode := &vnode{kind: kindBoxDir, box: s.root, name: "/"}
+			fids[fid] = rootNode
+			var e enc
+			e.qid(rootNode.qid())
+			if err := writeFrame(conn, Rattach, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Twalk:
+			fid := d.u32()
+			newfid := d.u32()
+			nwname := int(d.u16())
+			names := make([]string, nwname)
+			for i := 0; i < nwname; i++ {
+				names[i] = d.str()
+			}
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			cur, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			if nwname == 0 {
+				fids[newfid] = cur
+				var e enc
+				e.u16(0)
+				if err := writeFrame(conn, Rwalk, fr.tag, e.buf); err != nil {
+					return
+				}
+				continue
+			}
+
+			qids := make([]Qid, 0, nwname)
+			node := cur
+			for _, elem := range names {
+				next, found := node.walkOne(elem)
+				if !found {
+					break
+				}
+				node = next
+				qids = append(qids, node.qid())
+			}
+			if len(qids) == 0 {
+				_ = sendError(fr.tag, fmt.Errorf("file not found: %s", names[0]))
+				continue
+			}
+			if len(qids) == nwname {
+				fids[newfid] = node
+			}
+			var e enc
+			e.u16(uint16(len(qids)))
+			for _, q := range qids {
+				e.qid(q)
+			}
+			if err := writeFrame(conn, Rwalk, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Topen:
+			fid := d.u32()
+			_ = d.u8() // mode
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			node, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			delete(dirSnapshots, fid)
+			var e enc
+			e.qid(node.qid())
+			e.u32(msize - 24)
+			if err := writeFrame(conn, Ropen, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Tread:
+			fid := d.u32()
+			offset := d.u64()
+			count := d.u32()
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			node, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			var data []byte
+			if node.isDir() {
+				if offset == 0 {
+					var buf []byte
+					for _, child := range node.children() {
+						buf = append(buf, encodeStat(child.stat())...)
+					}
+					dirSnapshots[fid] = buf
+				}
+				data = dirSnapshots[fid]
+			} else {
+				data = node.readBytes()
+			}
+
+			var slice []byte
+			if offset < uint64(len(data)) {
+				end := offset + uint64(count)
+				if end > uint64(len(data)) {
+					end = uint64(len(data))
+				}
+				slice = data[offset:end]
+			}
+			var e enc
+			e.u32(uint32(len(slice)))
+			e.buf = append(e.buf, slice...)
+			if err := writeFrame(conn, Rread, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Twrite:
+			fid := d.u32()
+			_ = d.u64() // offset
+			count := d.u32()
+			if d.err != nil || uint32(len(d.b)) < count {
+				_ = sendError(fr.tag, io.ErrUnexpectedEOF)
+				continue
+			}
+			payload := d.b[:count]
+			node, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			if err := node.writeBytes(payload); err != nil {
+				_ = sendError(fr.tag, err)
+				continue
+			}
+			var e enc
+			e.u32(count)
+			if err := writeFrame(conn, Rwrite, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Tstat:
+			fid := d.u32()
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			node, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			stBytes := encodeStat(node.stat())
+			var e enc
+			e.u16(uint16(len(stBytes)))
+			e.buf = append(e.buf, stBytes...)
+			if err := writeFrame(conn, Rstat, fr.tag, e.buf); err != nil {
+				return
+			}
+
+		case Tclunk:
+			fid := d.u32()
+			delete(fids, fid)
+			delete(dirSnapshots, fid)
+			if err := writeFrame(conn, Rclunk, fr.tag, nil); err != nil {
+				return
+			}
+
+		case Tflush:
+			if err := writeFrame(conn, Rflush, fr.tag, nil); err != nil {
+				return
+			}
+
+		default:
+			_ = sendError(fr.tag, fmt.Errorf("unsupported 9P message type %d", fr.msgType))
+		}
+	}
+}
