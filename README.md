@@ -5,8 +5,8 @@ A daemonless, recursive runtime built in Go that dissolves the boundary between 
 ## Architecture
 
 - **Control Plane (Pure Plan 9):** Every running entity is a recursive **Universe** exposing a live `9P2000` control tree (`/ctl`, `/status`, `/limits/*`, `/universes/*`, `/srv/*`).
-- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces with hierarchical `cgroups v2` budgets.
-- **Cross-Platform Core:** Budget conservation math, recursive Universe supervision, and the `9P2000` wire server/client are 100% pure Go and verified natively on both macOS and Linux.
+- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces with hierarchical `cgroups v2` resource limits.
+- **Cross-Platform Core:** Hierarchical resource allocator math, recursive Universe supervision, and the `9P2000` wire server/client are 100% pure Go and verified natively on both macOS and Linux.
 
 ## Build & Test
 

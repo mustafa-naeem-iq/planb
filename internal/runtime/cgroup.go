@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"sync/atomic"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
@@ -31,15 +31,15 @@ func MemoryMaxString(memBytes uint64) string {
 }
 
 // ApplyCgroupLimits writes memory.max, cpu.max, and attaches pid under baseDir/relPath.
-func ApplyCgroupLimits(baseDir, relPath string, b budget.Budget, pid int) error {
+func ApplyCgroupLimits(baseDir, relPath string, r alloc.Resources, pid int) error {
 	dir := filepath.Join(baseDir, filepath.FromSlash(relPath))
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("cgroup mkdir %s: %w", dir, err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(MemoryMaxString(b.MemoryBytes)+"\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(MemoryMaxString(r.MemoryBytes)+"\n"), 0644); err != nil {
 		return fmt.Errorf("cgroup memory.max: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(CPUMaxString(b.CPUMilli)+"\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(CPUMaxString(r.CPUMilli)+"\n"), 0644); err != nil {
 		return fmt.Errorf("cgroup cpu.max: %w", err)
 	}
 	if pid > 0 {

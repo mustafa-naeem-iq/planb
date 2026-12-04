@@ -87,7 +87,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	// Best-effort cgroups v2 attachment when running with cgroup controller permissions.
 	if s.CgroupRoot != "" && !s.Rootless {
-		if err := ApplyCgroupLimits(s.CgroupRoot, spec.CgroupPath, spec.Budget, cmd.Process.Pid); err != nil {
+		if err := ApplyCgroupLimits(s.CgroupRoot, spec.CgroupPath, spec.Resources, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			return nil, err

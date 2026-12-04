@@ -1,10 +1,10 @@
-package budget_test
+package alloc_test
 
 import (
 	"errors"
 	"testing"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 )
 
 func TestParseMemory(t *testing.T) {
@@ -26,7 +26,7 @@ func TestParseMemory(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got, err := budget.ParseMemory(tc.in)
+		got, err := alloc.ParseMemory(tc.in)
 		if tc.wantErr {
 			if err == nil {
 				t.Errorf("ParseMemory(%q): expected error, got %d", tc.in, got)
@@ -61,7 +61,7 @@ func TestParseCPU(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got, err := budget.ParseCPU(tc.in)
+		got, err := alloc.ParseCPU(tc.in)
 		if tc.wantErr {
 			if err == nil {
 				t.Errorf("ParseCPU(%q): expected error, got %d", tc.in, got)
@@ -79,64 +79,64 @@ func TestParseCPU(t *testing.T) {
 }
 
 func TestFormatters(t *testing.T) {
-	if got := budget.FormatMemory(2 * 1024 * 1024 * 1024); got != "2G" {
+	if got := alloc.FormatMemory(2 * 1024 * 1024 * 1024); got != "2G" {
 		t.Fatalf("FormatMemory(2G) = %q, want 2G", got)
 	}
-	if got := budget.FormatMemory(256 * 1024 * 1024); got != "256M" {
+	if got := alloc.FormatMemory(256 * 1024 * 1024); got != "256M" {
 		t.Fatalf("FormatMemory(256M) = %q, want 256M", got)
 	}
-	if got := budget.FormatMemory(0); got != "0B" {
+	if got := alloc.FormatMemory(0); got != "0B" {
 		t.Fatalf("FormatMemory(0) = %q, want 0B", got)
 	}
-	if got := budget.FormatCPU(300); got != "30%" {
+	if got := alloc.FormatCPU(300); got != "30%" {
 		t.Fatalf("FormatCPU(300) = %q, want 30%%", got)
 	}
-	if got := budget.FormatCPU(125); got != "125m" {
+	if got := alloc.FormatCPU(125); got != "125m" {
 		t.Fatalf("FormatCPU(125) = %q, want 125m", got)
 	}
 }
 
-func TestPoolConservationInvariant(t *testing.T) {
-	pool, err := budget.NewPool(budget.Budget{
+func TestAllocatorConservationInvariant(t *testing.T) {
+	allocator, err := alloc.New(alloc.Resources{
 		MemoryBytes: 2 * 1024 * 1024 * 1024, // 2G
 		CPUMilli:    300,                    // 30%
 	})
 	if err != nil {
-		t.Fatalf("NewPool failed: %v", err)
+		t.Fatalf("alloc.New failed: %v", err)
 	}
 
 	// Carve 1G + 10% for child A (like Photoshop getting 1/3 of 30%)
-	childA := budget.Budget{MemoryBytes: 1024 * 1024 * 1024, CPUMilli: 100}
-	if err := pool.Allocate(childA); err != nil {
+	childA := alloc.Resources{MemoryBytes: 1024 * 1024 * 1024, CPUMilli: 100}
+	if err := allocator.Allocate(childA); err != nil {
 		t.Fatalf("Allocate childA failed: %v", err)
 	}
 
-	avail := pool.Available()
+	avail := allocator.Available()
 	if avail.MemoryBytes != 1024*1024*1024 || avail.CPUMilli != 200 {
 		t.Fatalf("unexpected available after childA: %+v", avail)
 	}
 
 	// Exceeding memory must fail without mutating state
-	err = pool.Allocate(budget.Budget{MemoryBytes: 2 * 1024 * 1024 * 1024, CPUMilli: 50})
-	if !errors.Is(err, budget.ErrInsufficientMemory) {
+	err = allocator.Allocate(alloc.Resources{MemoryBytes: 2 * 1024 * 1024 * 1024, CPUMilli: 50})
+	if !errors.Is(err, alloc.ErrInsufficientMemory) {
 		t.Fatalf("expected ErrInsufficientMemory, got %v", err)
 	}
 
 	// Exceeding CPU must fail without mutating state
-	err = pool.Allocate(budget.Budget{MemoryBytes: 512 * 1024 * 1024, CPUMilli: 250})
-	if !errors.Is(err, budget.ErrInsufficientCPU) {
+	err = allocator.Allocate(alloc.Resources{MemoryBytes: 512 * 1024 * 1024, CPUMilli: 250})
+	if !errors.Is(err, alloc.ErrInsufficientCPU) {
 		t.Fatalf("expected ErrInsufficientCPU, got %v", err)
 	}
 
 	// Shrinking below currently allocated must fail
-	err = pool.Resize(budget.Budget{MemoryBytes: 512 * 1024 * 1024, CPUMilli: 300})
-	if !errors.Is(err, budget.ErrBelowAllocated) {
+	err = allocator.Resize(alloc.Resources{MemoryBytes: 512 * 1024 * 1024, CPUMilli: 300})
+	if !errors.Is(err, alloc.ErrBelowAllocated) {
 		t.Fatalf("expected ErrBelowAllocated, got %v", err)
 	}
 
-	// Release childA reclaims full budget
-	pool.Release(childA)
-	if got := pool.Available(); got != pool.Total() {
-		t.Fatalf("after Release, Available %+v != Total %+v", got, pool.Total())
+	// Release childA reclaims full resources
+	allocator.Release(childA)
+	if got := allocator.Available(); got != allocator.Total() {
+		t.Fatalf("after Release, Available %+v != Total %+v", got, allocator.Total())
 	}
 }

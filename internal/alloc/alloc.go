@@ -1,4 +1,4 @@
-package budget
+package alloc
 
 import (
 	"errors"
@@ -10,10 +10,10 @@ import (
 )
 
 var (
-	ErrInvalidBudget      = errors.New("budget: invalid resource specification")
-	ErrInsufficientMemory = errors.New("budget: insufficient memory available in parent universe")
-	ErrInsufficientCPU    = errors.New("budget: insufficient CPU available in parent universe")
-	ErrBelowAllocated     = errors.New("budget: new limit is below currently allocated child universes")
+	ErrInvalidResources   = errors.New("alloc: invalid resource specification")
+	ErrInsufficientMemory = errors.New("alloc: insufficient memory available in parent universe")
+	ErrInsufficientCPU    = errors.New("alloc: insufficient CPU available in parent universe")
+	ErrBelowAllocated     = errors.New("alloc: new limit is below currently allocated child universes")
 )
 
 const (
@@ -23,17 +23,17 @@ const (
 	TiB uint64 = 1024 * GiB
 )
 
-// Budget represents a concrete slice of physical resources owned by a Universe.
+// Resources represents a concrete slice of physical resources owned by a Universe.
 // CPUMilli uses 1000 = 100% of one CPU core (e.g., 30% = 300).
-type Budget struct {
+type Resources struct {
 	MemoryBytes uint64
 	CPUMilli    uint64
 }
 
-// Validate checks that a Budget specifies positive resource bounds.
-func (b Budget) Validate() error {
-	if b.MemoryBytes == 0 || b.CPUMilli == 0 {
-		return ErrInvalidBudget
+// Validate checks that Resources specify positive bounds.
+func (r Resources) Validate() error {
+	if r.MemoryBytes == 0 || r.CPUMilli == 0 {
+		return ErrInvalidResources
 	}
 	return nil
 }
@@ -42,7 +42,7 @@ func (b Budget) Validate() error {
 func ParseMemory(s string) (uint64, error) {
 	raw := strings.TrimSpace(strings.ToUpper(s))
 	if raw == "" {
-		return 0, fmt.Errorf("%w: empty memory value", ErrInvalidBudget)
+		return 0, fmt.Errorf("%w: empty memory value", ErrInvalidResources)
 	}
 
 	var mult uint64 = 1
@@ -70,10 +70,10 @@ func ParseMemory(s string) (uint64, error) {
 
 	val, err := strconv.ParseUint(numStr, 10, 64)
 	if err != nil || val == 0 {
-		return 0, fmt.Errorf("%w: memory %q", ErrInvalidBudget, s)
+		return 0, fmt.Errorf("%w: memory %q", ErrInvalidResources, s)
 	}
 	if val > math.MaxUint64/mult {
-		return 0, fmt.Errorf("%w: memory overflow %q", ErrInvalidBudget, s)
+		return 0, fmt.Errorf("%w: memory overflow %q", ErrInvalidResources, s)
 	}
 	return val * mult, nil
 }
@@ -101,7 +101,7 @@ func FormatMemory(b uint64) string {
 func ParseCPU(s string) (uint64, error) {
 	raw := strings.TrimSpace(s)
 	if raw == "" {
-		return 0, fmt.Errorf("%w: empty cpu value", ErrInvalidBudget)
+		return 0, fmt.Errorf("%w: empty cpu value", ErrInvalidResources)
 	}
 
 	switch {
@@ -109,21 +109,21 @@ func ParseCPU(s string) (uint64, error) {
 		numStr := strings.TrimSuffix(raw, "%")
 		val, err := strconv.ParseUint(numStr, 10, 64)
 		if err != nil || val == 0 {
-			return 0, fmt.Errorf("%w: cpu %q", ErrInvalidBudget, s)
+			return 0, fmt.Errorf("%w: cpu %q", ErrInvalidResources, s)
 		}
 		if val > math.MaxUint64/10 {
-			return 0, fmt.Errorf("%w: cpu overflow %q", ErrInvalidBudget, s)
+			return 0, fmt.Errorf("%w: cpu overflow %q", ErrInvalidResources, s)
 		}
 		return val * 10, nil
 	case strings.HasSuffix(raw, "m") || strings.HasSuffix(raw, "M"):
 		numStr := raw[:len(raw)-1]
 		val, err := strconv.ParseUint(numStr, 10, 64)
 		if err != nil || val == 0 {
-			return 0, fmt.Errorf("%w: cpu %q", ErrInvalidBudget, s)
+			return 0, fmt.Errorf("%w: cpu %q", ErrInvalidResources, s)
 		}
 		return val, nil
 	default:
-		return 0, fmt.Errorf("%w: cpu %q (use %% or m)", ErrInvalidBudget, s)
+		return 0, fmt.Errorf("%w: cpu %q (use %% or m)", ErrInvalidResources, s)
 	}
 }
 
@@ -135,101 +135,101 @@ func FormatCPU(milli uint64) string {
 	return fmt.Sprintf("%dm", milli)
 }
 
-// Pool enforces strict hierarchical resource conservation for a Universe:
+// Allocator enforces strict hierarchical resource conservation for a Universe:
 // sum(children) <= total at all times.
-type Pool struct {
+type Allocator struct {
 	mu        sync.RWMutex
-	total     Budget
-	allocated Budget
+	total     Resources
+	allocated Resources
 }
 
-func NewPool(total Budget) (*Pool, error) {
+func New(total Resources) (*Allocator, error) {
 	if err := total.Validate(); err != nil {
 		return nil, err
 	}
-	return &Pool{total: total}, nil
+	return &Allocator{total: total}, nil
 }
 
-func (p *Pool) Total() Budget {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.total
+func (a *Allocator) Total() Resources {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.total
 }
 
-func (p *Pool) Allocated() Budget {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.allocated
+func (a *Allocator) Allocated() Resources {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.allocated
 }
 
-func (p *Pool) Available() Budget {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return Budget{
-		MemoryBytes: p.total.MemoryBytes - p.allocated.MemoryBytes,
-		CPUMilli:    p.total.CPUMilli - p.allocated.CPUMilli,
+func (a *Allocator) Available() Resources {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return Resources{
+		MemoryBytes: a.total.MemoryBytes - a.allocated.MemoryBytes,
+		CPUMilli:    a.total.CPUMilli - a.allocated.CPUMilli,
 	}
 }
 
-func (p *Pool) Allocate(req Budget) error {
+func (a *Allocator) Allocate(req Resources) error {
 	if err := req.Validate(); err != nil {
 		return err
 	}
-	return p.AllocateDelta(req.MemoryBytes, req.CPUMilli)
+	return a.AllocateDelta(req.MemoryBytes, req.CPUMilli)
 }
 
-// AllocateDelta reserves non-negative incremental memory and/or CPU from the pool atomically.
-func (p *Pool) AllocateDelta(memBytes, cpuMilli uint64) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// AllocateDelta reserves non-negative incremental memory and/or CPU atomically.
+func (a *Allocator) AllocateDelta(memBytes, cpuMilli uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
-	availMem := p.total.MemoryBytes - p.allocated.MemoryBytes
+	availMem := a.total.MemoryBytes - a.allocated.MemoryBytes
 	if memBytes > availMem {
 		return fmt.Errorf("%w: requested %s, available %s",
 			ErrInsufficientMemory, FormatMemory(memBytes), FormatMemory(availMem))
 	}
 
-	availCPU := p.total.CPUMilli - p.allocated.CPUMilli
+	availCPU := a.total.CPUMilli - a.allocated.CPUMilli
 	if cpuMilli > availCPU {
 		return fmt.Errorf("%w: requested %s, available %s",
 			ErrInsufficientCPU, FormatCPU(cpuMilli), FormatCPU(availCPU))
 	}
 
-	p.allocated.MemoryBytes += memBytes
-	p.allocated.CPUMilli += cpuMilli
+	a.allocated.MemoryBytes += memBytes
+	a.allocated.CPUMilli += cpuMilli
 	return nil
 }
 
-func (p *Pool) Release(b Budget) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (a *Allocator) Release(r Resources) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
-	if b.MemoryBytes >= p.allocated.MemoryBytes {
-		p.allocated.MemoryBytes = 0
+	if r.MemoryBytes >= a.allocated.MemoryBytes {
+		a.allocated.MemoryBytes = 0
 	} else {
-		p.allocated.MemoryBytes -= b.MemoryBytes
+		a.allocated.MemoryBytes -= r.MemoryBytes
 	}
 
-	if b.CPUMilli >= p.allocated.CPUMilli {
-		p.allocated.CPUMilli = 0
+	if r.CPUMilli >= a.allocated.CPUMilli {
+		a.allocated.CPUMilli = 0
 	} else {
-		p.allocated.CPUMilli -= b.CPUMilli
+		a.allocated.CPUMilli -= r.CPUMilli
 	}
 }
 
-func (p *Pool) Resize(newTotal Budget) error {
+func (a *Allocator) Resize(newTotal Resources) error {
 	if err := newTotal.Validate(); err != nil {
 		return err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
-	if newTotal.MemoryBytes < p.allocated.MemoryBytes || newTotal.CPUMilli < p.allocated.CPUMilli {
+	if newTotal.MemoryBytes < a.allocated.MemoryBytes || newTotal.CPUMilli < a.allocated.CPUMilli {
 		return fmt.Errorf("%w: requested (%s, %s), allocated (%s, %s)",
 			ErrBelowAllocated,
 			FormatMemory(newTotal.MemoryBytes), FormatCPU(newTotal.CPUMilli),
-			FormatMemory(p.allocated.MemoryBytes), FormatCPU(p.allocated.CPUMilli))
+			FormatMemory(a.allocated.MemoryBytes), FormatCPU(a.allocated.CPUMilli))
 	}
-	p.total = newTotal
+	a.total = newTotal
 	return nil
 }

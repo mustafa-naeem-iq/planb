@@ -5,14 +5,14 @@ import (
 	"strings"
 	"testing"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/fs9p"
 	"planb/internal/universe"
 )
 
 func TestNinePRecursiveUniverseControlTree(t *testing.T) {
-	root, err := universe.NewRoot("root", budget.Budget{
-		MemoryBytes: 2 * budget.GiB,
+	root, err := universe.NewRoot("root", alloc.Resources{
+		MemoryBytes: 2 * alloc.GiB,
 		CPUMilli:    1000,
 	}, nil)
 	if err != nil {

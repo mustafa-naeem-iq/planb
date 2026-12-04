@@ -9,7 +9,7 @@ import (
 	"strings"
 	"syscall"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/fs9p"
 	"planb/internal/runtime"
 	"planb/internal/universe"
@@ -57,8 +57,8 @@ Usage:
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	name := fs.String("name", "root", "root universe name")
-	memStr := fs.String("mem", "2G", "root memory budget (e.g. 512M, 2G)")
-	cpuStr := fs.String("cpu", "100%", "root CPU budget (e.g. 30%, 100%, 500m)")
+	memStr := fs.String("mem", "2G", "root memory limit (e.g. 512M, 2G)")
+	cpuStr := fs.String("cpu", "100%", "root CPU limit (e.g. 30%, 100%, 500m)")
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup/planb", "Linux cgroups v2 root directory")
 	dryRun := fs.Bool("dry-run", false, "simulate child processes in memory (for macOS/local testing)")
@@ -67,11 +67,11 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	mem, err := budget.ParseMemory(*memStr)
+	mem, err := alloc.ParseMemory(*memStr)
 	if err != nil {
 		return err
 	}
-	cpu, err := budget.ParseCPU(*cpuStr)
+	cpu, err := alloc.ParseCPU(*cpuStr)
 	if err != nil {
 		return err
 	}
@@ -86,7 +86,7 @@ func cmdServe(args []string) error {
 		}
 	}
 
-	root, err := universe.NewRoot(*name, budget.Budget{MemoryBytes: mem, CPUMilli: cpu}, spawner)
+	root, err := universe.NewRoot(*name, alloc.Resources{MemoryBytes: mem, CPUMilli: cpu}, spawner)
 	if err != nil {
 		return err
 	}
@@ -111,7 +111,7 @@ func cmdServe(args []string) error {
 	}()
 
 	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q (mem=%s cpu=%s) on %s\n",
-		*name, budget.FormatMemory(mem), budget.FormatCPU(cpu), *sock)
+		*name, alloc.FormatMemory(mem), alloc.FormatCPU(cpu), *sock)
 
 	srv := fs9p.NewServer(root)
 	err = srv.Serve(ln)

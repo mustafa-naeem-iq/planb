@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 )
 
 var (
@@ -29,7 +29,7 @@ type Spec struct {
 	Name       string
 	Command    []string
 	RootFS     string
-	Budget     budget.Budget
+	Resources  alloc.Resources
 	CgroupPath string
 }
 
@@ -52,7 +52,7 @@ type Universe struct {
 	command  []string
 	rootFS   string
 	parent   *Universe
-	pool     *budget.Pool
+	alloc    *alloc.Allocator
 	children map[string]*Universe
 	services map[string]string
 	proc     Process
@@ -66,19 +66,19 @@ func validateName(name string) error {
 	return nil
 }
 
-// NewRoot creates the top-level Universe owning the entire resource budget.
-func NewRoot(name string, total budget.Budget, spawner Spawner) (*Universe, error) {
+// NewRoot creates the top-level Universe owning the entire resource allocation.
+func NewRoot(name string, total alloc.Resources, spawner Spawner) (*Universe, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
-	pool, err := budget.NewPool(total)
+	allocator, err := alloc.New(total)
 	if err != nil {
 		return nil, err
 	}
 	return &Universe{
 		name:     name,
 		state:    StateRunning,
-		pool:     pool,
+		alloc:    allocator,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		spawner:  spawner,
@@ -116,9 +116,9 @@ func (u *Universe) Path() string {
 	return strings.Join(parts, "/")
 }
 
-func (u *Universe) Budget() budget.Budget    { return u.pool.Total() }
-func (u *Universe) Allocated() budget.Budget { return u.pool.Allocated() }
-func (u *Universe) Available() budget.Budget { return u.pool.Available() }
+func (u *Universe) Resources() alloc.Resources { return u.alloc.Total() }
+func (u *Universe) Allocated() alloc.Resources { return u.alloc.Allocated() }
+func (u *Universe) Available() alloc.Resources { return u.alloc.Available() }
 
 func (u *Universe) Child(name string) (*Universe, bool) {
 	u.mu.RLock()
@@ -161,12 +161,12 @@ func (u *Universe) Services() map[string]string {
 	return cp
 }
 
-// SpawnChild carves spec.Budget from this Universe's remaining budget and creates a nested child Universe.
+// SpawnChild carves spec.Resources from this Universe's allocator and creates a nested child Universe.
 func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	if err := validateName(spec.Name); err != nil {
 		return nil, err
 	}
-	if err := spec.Budget.Validate(); err != nil {
+	if err := spec.Resources.Validate(); err != nil {
 		return nil, err
 	}
 
@@ -179,14 +179,14 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		u.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
-	if err := u.pool.Allocate(spec.Budget); err != nil {
+	if err := u.alloc.Allocate(spec.Resources); err != nil {
 		u.mu.Unlock()
 		return nil, err
 	}
 
-	childPool, err := budget.NewPool(spec.Budget)
+	childAlloc, err := alloc.New(spec.Resources)
 	if err != nil {
-		u.pool.Release(spec.Budget)
+		u.alloc.Release(spec.Resources)
 		u.mu.Unlock()
 		return nil, err
 	}
@@ -200,7 +200,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	if spawner != nil && len(spec.Command) > 0 {
 		proc, err = spawner.Spawn(spec)
 		if err != nil {
-			u.pool.Release(spec.Budget)
+			u.alloc.Release(spec.Resources)
 			return nil, err
 		}
 	}
@@ -212,7 +212,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		command:  cmdCopy,
 		rootFS:   spec.RootFS,
 		parent:   u,
-		pool:     childPool,
+		alloc:    childAlloc,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		proc:     proc,
@@ -225,7 +225,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		if proc != nil {
 			_ = proc.Kill()
 		}
-		u.pool.Release(spec.Budget)
+		u.alloc.Release(spec.Resources)
 		return nil, ErrNotRunning
 	}
 	if _, exists := u.children[spec.Name]; exists {
@@ -233,7 +233,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		if proc != nil {
 			_ = proc.Kill()
 		}
-		u.pool.Release(spec.Budget)
+		u.alloc.Release(spec.Resources)
 		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
 	u.children[spec.Name] = child
@@ -242,49 +242,49 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	return child, nil
 }
 
-// UpdateBudget adjusts this Universe's budget while preserving parent and child conservation invariants.
-func (u *Universe) UpdateBudget(newBudget budget.Budget) error {
-	if err := newBudget.Validate(); err != nil {
+// UpdateResources adjusts this Universe's resource limits while preserving parent and child conservation invariants.
+func (u *Universe) UpdateResources(newRes alloc.Resources) error {
+	if err := newRes.Validate(); err != nil {
 		return err
 	}
 
-	cur := u.pool.Total()
+	cur := u.alloc.Total()
 	if u.parent != nil {
-		var add budget.Budget
-		if newBudget.MemoryBytes > cur.MemoryBytes {
-			add.MemoryBytes = newBudget.MemoryBytes - cur.MemoryBytes
+		var add alloc.Resources
+		if newRes.MemoryBytes > cur.MemoryBytes {
+			add.MemoryBytes = newRes.MemoryBytes - cur.MemoryBytes
 		}
-		if newBudget.CPUMilli > cur.CPUMilli {
-			add.CPUMilli = newBudget.CPUMilli - cur.CPUMilli
+		if newRes.CPUMilli > cur.CPUMilli {
+			add.CPUMilli = newRes.CPUMilli - cur.CPUMilli
 		}
 		if add.MemoryBytes > 0 || add.CPUMilli > 0 {
-			if err := u.parent.pool.AllocateDelta(add.MemoryBytes, add.CPUMilli); err != nil {
+			if err := u.parent.alloc.AllocateDelta(add.MemoryBytes, add.CPUMilli); err != nil {
 				return err
 			}
-			if err := u.pool.Resize(newBudget); err != nil {
-				u.parent.pool.Release(add)
+			if err := u.alloc.Resize(newRes); err != nil {
+				u.parent.alloc.Release(add)
 				return err
 			}
 		} else {
-			if err := u.pool.Resize(newBudget); err != nil {
+			if err := u.alloc.Resize(newRes); err != nil {
 				return err
 			}
 		}
 
-		var rel budget.Budget
-		if cur.MemoryBytes > newBudget.MemoryBytes {
-			rel.MemoryBytes = cur.MemoryBytes - newBudget.MemoryBytes
+		var rel alloc.Resources
+		if cur.MemoryBytes > newRes.MemoryBytes {
+			rel.MemoryBytes = cur.MemoryBytes - newRes.MemoryBytes
 		}
-		if cur.CPUMilli > newBudget.CPUMilli {
-			rel.CPUMilli = cur.CPUMilli - newBudget.CPUMilli
+		if cur.CPUMilli > newRes.CPUMilli {
+			rel.CPUMilli = cur.CPUMilli - newRes.CPUMilli
 		}
 		if rel.MemoryBytes > 0 || rel.CPUMilli > 0 {
-			u.parent.pool.Release(rel)
+			u.parent.alloc.Release(rel)
 		}
 		return nil
 	}
 
-	return u.pool.Resize(newBudget)
+	return u.alloc.Resize(newRes)
 }
 
 // Kill terminates this Universe and cascades teardown to all descendants, reclaiming resources to its parent.
@@ -302,7 +302,7 @@ func (u *Universe) Kill() error {
 	proc := u.proc
 	parent := u.parent
 	name := u.name
-	ownTotal := u.pool.Total()
+	ownTotal := u.alloc.Total()
 	u.mu.Unlock()
 
 	var firstErr error
@@ -320,7 +320,7 @@ func (u *Universe) Kill() error {
 		parent.mu.Lock()
 		delete(parent.children, name)
 		parent.mu.Unlock()
-		parent.pool.Release(ownTotal)
+		parent.alloc.Release(ownTotal)
 	}
 	return firstErr
 }
@@ -339,17 +339,17 @@ func (u *Universe) Status() string {
 	}
 	u.mu.RUnlock()
 
-	tot := u.pool.Total()
-	avail := u.pool.Available()
+	tot := u.alloc.Total()
+	avail := u.alloc.Available()
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "name=%s\n", name)
 	fmt.Fprintf(&sb, "path=%s\n", u.Path())
 	fmt.Fprintf(&sb, "state=%s\n", state)
 	fmt.Fprintf(&sb, "pid=%d\n", pid)
-	fmt.Fprintf(&sb, "mem=%s\n", budget.FormatMemory(tot.MemoryBytes))
-	fmt.Fprintf(&sb, "cpu=%s\n", budget.FormatCPU(tot.CPUMilli))
-	fmt.Fprintf(&sb, "avail_mem=%s\n", budget.FormatMemory(avail.MemoryBytes))
-	fmt.Fprintf(&sb, "avail_cpu=%s\n", budget.FormatCPU(avail.CPUMilli))
+	fmt.Fprintf(&sb, "mem=%s\n", alloc.FormatMemory(tot.MemoryBytes))
+	fmt.Fprintf(&sb, "cpu=%s\n", alloc.FormatCPU(tot.CPUMilli))
+	fmt.Fprintf(&sb, "avail_mem=%s\n", alloc.FormatMemory(avail.MemoryBytes))
+	fmt.Fprintf(&sb, "avail_cpu=%s\n", alloc.FormatCPU(avail.CPUMilli))
 	fmt.Fprintf(&sb, "universes=%d\n", childCount)
 	if rootFS != "" {
 		fmt.Fprintf(&sb, "rootfs=%s\n", rootFS)
@@ -388,17 +388,17 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 			tok := fields[i]
 			switch {
 			case strings.HasPrefix(tok, "mem="):
-				v, err := budget.ParseMemory(strings.TrimPrefix(tok, "mem="))
+				v, err := alloc.ParseMemory(strings.TrimPrefix(tok, "mem="))
 				if err != nil {
 					return "", err
 				}
-				spec.Budget.MemoryBytes = v
+				spec.Resources.MemoryBytes = v
 			case strings.HasPrefix(tok, "cpu="):
-				v, err := budget.ParseCPU(strings.TrimPrefix(tok, "cpu="))
+				v, err := alloc.ParseCPU(strings.TrimPrefix(tok, "cpu="))
 				if err != nil {
 					return "", err
 				}
-				spec.Budget.CPUMilli = v
+				spec.Resources.CPUMilli = v
 			case strings.HasPrefix(tok, "rootfs="):
 				spec.RootFS = strings.TrimPrefix(tok, "rootfs=")
 			case strings.HasPrefix(tok, "cmd="):
@@ -419,20 +419,20 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 		return fmt.Sprintf("spawned %s\n", child.Path()), nil
 
 	case "limit":
-		cur := u.Budget()
+		cur := u.Resources()
 		updated := cur
 		changed := false
 		for _, tok := range fields[1:] {
 			switch {
 			case strings.HasPrefix(tok, "mem="):
-				v, err := budget.ParseMemory(strings.TrimPrefix(tok, "mem="))
+				v, err := alloc.ParseMemory(strings.TrimPrefix(tok, "mem="))
 				if err != nil {
 					return "", err
 				}
 				updated.MemoryBytes = v
 				changed = true
 			case strings.HasPrefix(tok, "cpu="):
-				v, err := budget.ParseCPU(strings.TrimPrefix(tok, "cpu="))
+				v, err := alloc.ParseCPU(strings.TrimPrefix(tok, "cpu="))
 				if err != nil {
 					return "", err
 				}
@@ -445,7 +445,7 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 		if !changed {
 			return "", fmt.Errorf("%w: usage: limit [mem=<size>] [cpu=<quota>]", ErrInvalidCommand)
 		}
-		if err := u.UpdateBudget(updated); err != nil {
+		if err := u.UpdateResources(updated); err != nil {
 			return "", err
 		}
 		return "ok\n", nil

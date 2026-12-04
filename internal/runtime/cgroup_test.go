@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/runtime"
 )
 
@@ -18,11 +18,11 @@ func TestCgroupV2FormattingAndApply(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	b := budget.Budget{
-		MemoryBytes: 256 * budget.MiB,
+	r := alloc.Resources{
+		MemoryBytes: 256 * alloc.MiB,
 		CPUMilli:    200,
 	}
-	if err := runtime.ApplyCgroupLimits(tmp, "root/rails/python", b, 4242); err != nil {
+	if err := runtime.ApplyCgroupLimits(tmp, "root/rails/python", r, 4242); err != nil {
 		t.Fatalf("ApplyCgroupLimits failed: %v", err)
 	}
 

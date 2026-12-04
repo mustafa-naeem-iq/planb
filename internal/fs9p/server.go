@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
@@ -61,12 +61,12 @@ func (n *vnode) readBytes() []byte {
 	case kindStatusFile:
 		return []byte(n.universe.Status())
 	case kindLimitMemFile:
-		return []byte(budget.FormatMemory(n.universe.Budget().MemoryBytes) + "\n")
+		return []byte(alloc.FormatMemory(n.universe.Resources().MemoryBytes) + "\n")
 	case kindLimitCPUFile:
-		return []byte(budget.FormatCPU(n.universe.Budget().CPUMilli) + "\n")
+		return []byte(alloc.FormatCPU(n.universe.Resources().CPUMilli) + "\n")
 	case kindLimitAvailFile:
 		a := n.universe.Available()
-		return []byte(fmt.Sprintf("mem=%s\ncpu=%s\n", budget.FormatMemory(a.MemoryBytes), budget.FormatCPU(a.CPUMilli)))
+		return []byte(fmt.Sprintf("mem=%s\ncpu=%s\n", alloc.FormatMemory(a.MemoryBytes), alloc.FormatCPU(a.CPUMilli)))
 	case kindSrvFile:
 		svcs := n.universe.Services()
 		return []byte(svcs[n.svcName] + "\n")
@@ -82,21 +82,21 @@ func (n *vnode) writeBytes(data []byte) error {
 		_, err := n.universe.ExecCtl(text)
 		return err
 	case kindLimitMemFile:
-		mem, err := budget.ParseMemory(text)
+		mem, err := alloc.ParseMemory(text)
 		if err != nil {
 			return err
 		}
-		cur := n.universe.Budget()
+		cur := n.universe.Resources()
 		cur.MemoryBytes = mem
-		return n.universe.UpdateBudget(cur)
+		return n.universe.UpdateResources(cur)
 	case kindLimitCPUFile:
-		cpu, err := budget.ParseCPU(text)
+		cpu, err := alloc.ParseCPU(text)
 		if err != nil {
 			return err
 		}
-		cur := n.universe.Budget()
+		cur := n.universe.Resources()
 		cur.CPUMilli = cpu
-		return n.universe.UpdateBudget(cur)
+		return n.universe.UpdateResources(cur)
 	default:
 		return errors.New("permission denied: read-only file")
 	}

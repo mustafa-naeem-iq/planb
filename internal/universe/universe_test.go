@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"planb/internal/budget"
+	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
@@ -50,12 +50,12 @@ func (s *fakeSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	return p, nil
 }
 
-func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
+func TestRecursiveUniverseNestingAndResourceReclamation(t *testing.T) {
 	spawner := newFakeSpawner()
 
 	// Root universe: 2G RAM, 100% CPU
-	root, err := universe.NewRoot("root", budget.Budget{
-		MemoryBytes: 2 * budget.GiB,
+	root, err := universe.NewRoot("root", alloc.Resources{
+		MemoryBytes: 2 * alloc.GiB,
 		CPUMilli:    1000,
 	}, spawner)
 	if err != nil {
@@ -64,9 +64,9 @@ func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
 
 	// Level 1: rails universe carved from root (1G RAM, 50% CPU)
 	rails, err := root.SpawnChild(universe.Spec{
-		Name:    "rails",
-		Command: []string{"/usr/bin/ruby", "server.rb"},
-		Budget:  budget.Budget{MemoryBytes: 1 * budget.GiB, CPUMilli: 500},
+		Name:      "rails",
+		Command:   []string{"/usr/bin/ruby", "server.rb"},
+		Resources: alloc.Resources{MemoryBytes: 1 * alloc.GiB, CPUMilli: 500},
 	})
 	if err != nil {
 		t.Fatalf("SpawnChild rails failed: %v", err)
@@ -77,9 +77,9 @@ func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
 
 	// Level 2: python universe carved from rails (256M RAM, 20% CPU)
 	py, err := rails.SpawnChild(universe.Spec{
-		Name:    "python",
-		Command: []string{"/usr/bin/python3", "worker.py"},
-		Budget:  budget.Budget{MemoryBytes: 256 * budget.MiB, CPUMilli: 200},
+		Name:      "python",
+		Command:   []string{"/usr/bin/python3", "worker.py"},
+		Resources: alloc.Resources{MemoryBytes: 256 * alloc.MiB, CPUMilli: 200},
 	})
 	if err != nil {
 		t.Fatalf("SpawnChild python failed: %v", err)
@@ -88,22 +88,22 @@ func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
 		t.Fatalf("py.Path() = %q, want root/rails/python", py.Path())
 	}
 
-	// Level 3: grandchild universe cannot exceed python's remaining budget
+	// Level 3: grandchild universe cannot exceed python's remaining allocation
 	_, err = py.SpawnChild(universe.Spec{
-		Name:   "overflow",
-		Budget: budget.Budget{MemoryBytes: 512 * budget.MiB, CPUMilli: 100},
+		Name:      "overflow",
+		Resources: alloc.Resources{MemoryBytes: 512 * alloc.MiB, CPUMilli: 100},
 	})
-	if !errors.Is(err, budget.ErrInsufficientMemory) {
+	if !errors.Is(err, alloc.ErrInsufficientMemory) {
 		t.Fatalf("expected ErrInsufficientMemory for grandchild overflow, got %v", err)
 	}
 
-	// Verify rails remaining budget: 768M RAM, 30% CPU
+	// Verify rails remaining allocation: 768M RAM, 30% CPU
 	railsAvail := rails.Available()
-	if railsAvail.MemoryBytes != 768*budget.MiB || railsAvail.CPUMilli != 300 {
+	if railsAvail.MemoryBytes != 768*alloc.MiB || railsAvail.CPUMilli != 300 {
 		t.Fatalf("rails available = %+v, want 768M / 300m", railsAvail)
 	}
 
-	// Kill rails -> must cascade kill python and reclaim rails budget to root
+	// Kill rails -> must cascade kill python and reclaim rails resources to root
 	if err := rails.Kill(); err != nil {
 		t.Fatalf("rails.Kill failed: %v", err)
 	}
@@ -116,36 +116,36 @@ func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
 	if _, exists := root.Child("rails"); exists {
 		t.Fatalf("expected rails to be removed from root children after Kill")
 	}
-	if got := root.Available(); got != root.Budget() {
-		t.Fatalf("expected full budget reclaimed to root, got %+v != %+v", got, root.Budget())
+	if got := root.Available(); got != root.Resources() {
+		t.Fatalf("expected full resources reclaimed to root, got %+v != %+v", got, root.Resources())
 	}
 }
 
-func TestSpawnFailureReleasesBudget(t *testing.T) {
+func TestSpawnFailureReleasesResources(t *testing.T) {
 	spawner := newFakeSpawner()
 	spawner.failOn = "broken"
 
-	root, err := universe.NewRoot("root", budget.Budget{MemoryBytes: 1 * budget.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 1 * alloc.GiB, CPUMilli: 1000}, spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
 	_, err = root.SpawnChild(universe.Spec{
-		Name:    "broken",
-		Command: []string{"/bin/false"},
-		Budget:  budget.Budget{MemoryBytes: 512 * budget.MiB, CPUMilli: 500},
+		Name:      "broken",
+		Command:   []string{"/bin/false"},
+		Resources: alloc.Resources{MemoryBytes: 512 * alloc.MiB, CPUMilli: 500},
 	})
 	if err == nil {
 		t.Fatalf("expected spawn error")
 	}
-	if got := root.Available(); got != root.Budget() {
-		t.Fatalf("budget leaked on spawn failure: available=%+v, total=%+v", got, root.Budget())
+	if got := root.Available(); got != root.Resources() {
+		t.Fatalf("resources leaked on spawn failure: available=%+v, total=%+v", got, root.Resources())
 	}
 }
 
 func TestExecCtlProtocol(t *testing.T) {
 	spawner := newFakeSpawner()
-	root, err := universe.NewRoot("root", budget.Budget{MemoryBytes: 2 * budget.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 2 * alloc.GiB, CPUMilli: 1000}, spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
@@ -175,8 +175,8 @@ func TestExecCtlProtocol(t *testing.T) {
 	if _, err := nanoUni.ExecCtl("limit mem=512M cpu=25%"); err != nil {
 		t.Fatalf("ExecCtl limit failed: %v", err)
 	}
-	if nanoUni.Budget().MemoryBytes != 512*budget.MiB || nanoUni.Budget().CPUMilli != 250 {
-		t.Fatalf("unexpected resized budget: %+v", nanoUni.Budget())
+	if nanoUni.Resources().MemoryBytes != 512*alloc.MiB || nanoUni.Resources().CPUMilli != 250 {
+		t.Fatalf("unexpected resized resources: %+v", nanoUni.Resources())
 	}
 
 	// Kill nano via ctl -> reclaims everything back to root
