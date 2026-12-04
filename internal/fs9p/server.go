@@ -36,6 +36,15 @@ type vnode struct {
 	parent   *vnode
 }
 
+func (n *vnode) isWritable() bool {
+	switch n.kind {
+	case kindCtlFile, kindLimitMemFile, kindLimitCPUFile:
+		return true
+	default:
+		return false
+	}
+}
+
 func (n *vnode) isDir() bool {
 	switch n.kind {
 	case kindUniverseDir, kindLimitsDir, kindUniversesDir, kindSrvDir:
@@ -331,7 +340,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 
 		case Topen:
 			fid := d.u32()
-			_ = d.u8() // mode
+			mode := d.u8()
 			if d.err != nil {
 				_ = sendError(fr.tag, d.err)
 				continue
@@ -339,6 +348,11 @@ func (s *Server) ServeConn(conn net.Conn) {
 			node, ok := fids[fid]
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			access := mode & 0x03
+			if (access == OWRITE || access == ORDWR || (mode&OTRUNC) != 0) && !node.isWritable() {
+				_ = sendError(fr.tag, errors.New("permission denied: read-only file"))
 				continue
 			}
 			delete(dirSnapshots, fid)
@@ -362,7 +376,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
 			}
-			var data []byte
+			var slice []byte
 			if node.isDir() {
 				if offset == 0 {
 					var buf []byte
@@ -371,18 +385,32 @@ func (s *Server) ServeConn(conn net.Conn) {
 					}
 					dirSnapshots[fid] = buf
 				}
-				data = dirSnapshots[fid]
-			} else {
-				data = node.readBytes()
-			}
-
-			var slice []byte
-			if offset < uint64(len(data)) {
-				end := offset + uint64(count)
-				if end > uint64(len(data)) {
-					end = uint64(len(data))
+				data := dirSnapshots[fid]
+				if offset < uint64(len(data)) {
+					pos := int(offset)
+					limit := pos + int(count)
+					if limit > len(data) {
+						limit = len(data)
+					}
+					end := pos
+					for end+2 <= limit {
+						recLen := 2 + int(data[end]) + int(data[end+1])<<8
+						if end+recLen > limit {
+							break
+						}
+						end += recLen
+					}
+					slice = data[pos:end]
 				}
-				slice = data[offset:end]
+			} else {
+				data := node.readBytes()
+				if offset < uint64(len(data)) {
+					end := offset + uint64(count)
+					if end > uint64(len(data)) {
+						end = uint64(len(data))
+					}
+					slice = data[offset:end]
+				}
 			}
 			var e enc
 			e.u32(uint32(len(slice)))
@@ -444,6 +472,26 @@ func (s *Server) ServeConn(conn net.Conn) {
 
 		case Tflush:
 			if err := writeFrame(conn, Rflush, fr.tag, nil); err != nil {
+				return
+			}
+
+		case Twstat:
+			fid := d.u32()
+			_ = decodeStat(&d)
+			if d.err != nil {
+				_ = sendError(fr.tag, d.err)
+				continue
+			}
+			node, ok := fids[fid]
+			if !ok {
+				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
+				continue
+			}
+			if !node.isWritable() {
+				_ = sendError(fr.tag, errors.New("permission denied: read-only file"))
+				continue
+			}
+			if err := writeFrame(conn, Rwstat, fr.tag, nil); err != nil {
 				return
 			}
 

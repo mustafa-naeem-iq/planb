@@ -235,6 +235,39 @@ func (c *Client) WriteFile(path string, data []byte) error {
 	return nil
 }
 
+// Truncate issues a 9P2000 Twstat setting length=0 (matching Linux v9fs O_TRUNC behavior).
+func (c *Client) Truncate(path string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	fid, err := c.walk(path)
+	if err != nil {
+		return err
+	}
+	defer c.clunk(fid)
+
+	st := encodeStat(Stat{
+		Type:   0xFFFF,
+		Dev:    0xFFFFFFFF,
+		Qid:    Qid{Type: 0xFF, Vers: 0xFFFFFFFF, Path: 0xFFFFFFFFFFFFFFFF},
+		Mode:   0xFFFFFFFF,
+		Atime:  0xFFFFFFFF,
+		Mtime:  0xFFFFFFFF,
+		Length: 0,
+	})
+	var e enc
+	e.u32(fid)
+	e.buf = append(e.buf, st...)
+	fr, err := c.rpc(Twstat, c.allocTag(), e.buf)
+	if err != nil {
+		return err
+	}
+	if fr.msgType != Rwstat {
+		return fmt.Errorf("%w: expected Rwstat, got %d", ErrProtocol, fr.msgType)
+	}
+	return nil
+}
+
 // List reads and decodes 9P2000 Stat entries for a directory path.
 func (c *Client) List(path string) ([]Stat, error) {
 	raw, err := c.ReadFile(path)

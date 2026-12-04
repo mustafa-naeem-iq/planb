@@ -29,7 +29,9 @@ func NewLinuxSpawner(cgroupRoot string, rootless bool) (*LinuxSpawner, error) {
 }
 
 type linuxProcess struct {
-	cmd *exec.Cmd
+	cmd        *exec.Cmd
+	cgroupRoot string
+	cgroupPath string
 }
 
 func (p *linuxProcess) PID() int {
@@ -45,6 +47,7 @@ func (p *linuxProcess) Kill() error {
 	}
 	err := p.cmd.Process.Kill()
 	_, _ = p.cmd.Process.Wait()
+	CleanupCgroup(p.cgroupRoot, p.cgroupPath)
 	return err
 }
 
@@ -61,14 +64,13 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	args = append(args, spec.Command...)
 
 	cmd := exec.Command("/proc/self/exe", args...)
-	cmd.Stdin = os.Stdin
+	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	flags := uintptr(syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC)
 	attr := &syscall.SysProcAttr{
-		Cloneflags:   flags,
-		Unshareflags: syscall.CLONE_NEWNS,
+		Cloneflags: flags,
 	}
 	if s.Rootless {
 		attr.Cloneflags |= syscall.CLONE_NEWUSER
@@ -86,15 +88,22 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	}
 
 	// Best-effort cgroups v2 attachment when running with cgroup controller permissions.
+	var appliedCgroupRoot string
 	if s.CgroupRoot != "" && !s.Rootless {
 		if err := ApplyCgroupLimits(s.CgroupRoot, spec.CgroupPath, spec.Resources, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
+			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
 			return nil, err
 		}
+		appliedCgroupRoot = s.CgroupRoot
 	}
 
-	return &linuxProcess{cmd: cmd}, nil
+	return &linuxProcess{
+		cmd:        cmd,
+		cgroupRoot: appliedCgroupRoot,
+		cgroupPath: spec.CgroupPath,
+	}, nil
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
@@ -115,9 +124,9 @@ func InitChild(name, rootFS string, command []string) error {
 		if err := pivotInto(rootFS); err != nil {
 			return fmt.Errorf("init-child: pivot_root: %w", err)
 		}
-		if err := os.MkdirAll("/proc", 0555); err == nil {
-			_ = syscall.Mount("proc", "/proc", "proc", 0, "")
-		}
+	}
+	if err := os.MkdirAll("/proc", 0555); err == nil {
+		_ = syscall.Mount("proc", "/proc", "proc", 0, "")
 	}
 
 	binPath, err := exec.LookPath(command[0])

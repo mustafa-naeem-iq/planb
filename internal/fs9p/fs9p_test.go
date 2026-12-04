@@ -116,3 +116,36 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 		t.Fatalf("expected 0 universes after kill, got %d", len(children))
 	}
 }
+
+func TestNinePTwstatForShellRedirection(t *testing.T) {
+	root, err := universe.NewRoot("root", alloc.Resources{
+		MemoryBytes: 1 * alloc.GiB,
+		CPUMilli:    1000,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewRoot failed: %v", err)
+	}
+
+	srvConn, cliConn := net.Pipe()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	srv := fs9p.NewServer(root)
+	go srv.ServeConn(srvConn)
+
+	client, err := fs9p.NewClient(cliConn)
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	// Writable control files must accept Twstat truncate (issued by Linux v9fs on O_TRUNC / >).
+	if err := client.Truncate("/ctl"); err != nil {
+		t.Fatalf("Truncate(/ctl) failed: %v", err)
+	}
+
+	// Read-only files must reject Twstat truncate with Rerror.
+	if err := client.Truncate("/status"); err == nil {
+		t.Fatalf("expected Truncate(/status) on read-only file to fail")
+	}
+}
