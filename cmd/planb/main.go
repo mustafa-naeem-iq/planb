@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"planb/internal/alloc"
 	"planb/internal/fs9p"
 	"planb/internal/runtime"
 	"planb/internal/store"
@@ -59,7 +58,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `PlanB — Recursive Plan 9 / 9P2000 Universe Runtime
 
 Usage:
-  planb serve [--name root] [--mem 2G] [--cpu 100%] [--sock /tmp/planb.sock] [--store /var/lib/planb/store] [--work /var/lib/planb/work] [--dry-run] [--rootless]
+  planb serve [--name root] [--sock /tmp/planb.sock] [--store /var/lib/planb/store] [--work /var/lib/planb/work] [--dry-run] [--rootless]
   planb pull  [--store /var/lib/planb/store] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb store [--store /var/lib/planb/store]
   planb ls    [--sock /tmp/planb.sock] <path>
@@ -71,8 +70,6 @@ Usage:
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	name := fs.String("name", "root", "root universe name")
-	memStr := fs.String("mem", "2G", "root memory limit (e.g. 512M, 2G)")
-	cpuStr := fs.String("cpu", "100%", "root CPU limit (e.g. 30%, 100%, 500m)")
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup/planb", "Linux cgroups v2 root directory")
 	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
@@ -83,16 +80,8 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	mem, err := alloc.ParseMemory(*memStr)
-	if err != nil {
-		return err
-	}
-	cpu, err := alloc.ParseCPU(*cpuStr)
-	if err != nil {
-		return err
-	}
-
 	var spawner universe.Spawner
+	var err error
 	if *dryRun {
 		spawner = runtime.NewDryRunSpawner()
 	} else {
@@ -102,7 +91,7 @@ func cmdServe(args []string) error {
 		}
 	}
 
-	root, err := universe.NewRoot(*name, alloc.Resources{MemoryBytes: mem, CPUMilli: cpu}, spawner)
+	root, err := universe.NewRoot(*name, spawner)
 	if err != nil {
 		return err
 	}
@@ -126,8 +115,7 @@ func cmdServe(args []string) error {
 		_ = ln.Close()
 	}()
 
-	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q (mem=%s cpu=%s) on %s\n",
-		*name, alloc.FormatMemory(mem), alloc.FormatCPU(cpu), *sock)
+	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q on %s\n", *name, *sock)
 
 	srv := fs9p.NewServer(root)
 	err = srv.Serve(ln)

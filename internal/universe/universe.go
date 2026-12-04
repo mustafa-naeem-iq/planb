@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"unicode"
-
-	"planb/internal/alloc"
 )
 
 var (
@@ -26,13 +24,23 @@ const (
 	StateStopped State = "stopped"
 )
 
+// Usage represents live dynamic resource consumption for a Universe (self + all descendants).
+type Usage struct {
+	MemoryBytes uint64
+	CPUUsec     uint64
+}
+
+// UsageReader is optionally implemented by a Spawner to expose live kernel usage metrics.
+type UsageReader interface {
+	Usage(cgroupPath string) (Usage, error)
+}
+
 // Spec defines the parameters for spawning a child Universe.
 type Spec struct {
 	Name       string
 	Command    []string
 	RootFS     string
 	Package    string
-	Resources  alloc.Resources
 	CgroupPath string
 	Self       *Universe
 }
@@ -43,12 +51,12 @@ type Process interface {
 	Kill() error
 }
 
-// Spawner isolates platform-specific process/namespace creation (Linux vs mock/stub).
+// Spawner isolates platform-specific process/namespace creation (Linux vs dry-run/stub).
 type Spawner interface {
 	Spawn(spec Spec) (Process, error)
 }
 
-// Universe is a recursive, resource-budgeted App/OS hybrid node in the PlanB tree.
+// Universe is a recursive, dynamic App/OS hybrid node in the PlanB tree.
 type Universe struct {
 	mu       sync.RWMutex
 	name     string
@@ -57,7 +65,6 @@ type Universe struct {
 	rootFS   string
 	pkg      string
 	parent   *Universe
-	alloc    *alloc.Allocator
 	children map[string]*Universe
 	services map[string]string
 	proc     Process
@@ -71,19 +78,42 @@ func validateName(name string) error {
 	return nil
 }
 
-// NewRoot creates the top-level Universe owning the entire resource allocation.
-func NewRoot(name string, total alloc.Resources, spawner Spawner) (*Universe, error) {
-	if err := validateName(name); err != nil {
-		return nil, err
+// FormatBytes formats a byte count concisely (e.g. 0B, 512K, 30M, 1.5G).
+func FormatBytes(b uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case b >= gib:
+		if b%gib == 0 {
+			return fmt.Sprintf("%dG", b/gib)
+		}
+		return fmt.Sprintf("%.1fG", float64(b)/float64(gib))
+	case b >= mib:
+		if b%mib == 0 {
+			return fmt.Sprintf("%dM", b/mib)
+		}
+		return fmt.Sprintf("%.1fM", float64(b)/float64(mib))
+	case b >= kib:
+		if b%kib == 0 {
+			return fmt.Sprintf("%dK", b/kib)
+		}
+		return fmt.Sprintf("%.1fK", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%dB", b)
 	}
-	allocator, err := alloc.New(total)
-	if err != nil {
+}
+
+// NewRoot creates the top-level Universe.
+func NewRoot(name string, spawner Spawner) (*Universe, error) {
+	if err := validateName(name); err != nil {
 		return nil, err
 	}
 	return &Universe{
 		name:     name,
 		state:    StateRunning,
-		alloc:    allocator,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		spawner:  spawner,
@@ -110,21 +140,6 @@ func (u *Universe) PID() int {
 	return u.proc.PID()
 }
 
-func (u *Universe) Path() string {
-	var parts []string
-	for cur := u; cur != nil; cur = cur.parent {
-		parts = append(parts, cur.Name())
-	}
-	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
-		parts[i], parts[j] = parts[j], parts[i]
-	}
-	return strings.Join(parts, "/")
-}
-
-func (u *Universe) Resources() alloc.Resources { return u.alloc.Total() }
-func (u *Universe) Allocated() alloc.Resources { return u.alloc.Allocated() }
-func (u *Universe) Available() alloc.Resources { return u.alloc.Available() }
-
 func (u *Universe) Package() string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
@@ -135,6 +150,17 @@ func (u *Universe) Command() []string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
 	return append([]string(nil), u.command...)
+}
+
+func (u *Universe) Path() string {
+	var parts []string
+	for cur := u; cur != nil; cur = cur.parent {
+		parts = append(parts, cur.Name())
+	}
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return strings.Join(parts, "/")
 }
 
 func (u *Universe) Child(name string) (*Universe, bool) {
@@ -178,7 +204,24 @@ func (u *Universe) Services() map[string]string {
 	return cp
 }
 
-// SpawnChild carves spec.Resources from this Universe's allocator and creates a nested child Universe.
+// Usage queries live dynamic memory and CPU consumption for this Universe and all its descendants.
+func (u *Universe) Usage() Usage {
+	if reader, ok := u.spawner.(UsageReader); ok {
+		if got, err := reader.Usage(u.Path()); err == nil {
+			return got
+		}
+	}
+	return Usage{}
+}
+
+// UsageText formats live usage metrics for /usage over 9P2000.
+func (u *Universe) UsageText() string {
+	usg := u.Usage()
+	return fmt.Sprintf("mem_bytes=%d\nmem=%s\ncpu_usec=%d\n",
+		usg.MemoryBytes, FormatBytes(usg.MemoryBytes), usg.CPUUsec)
+}
+
+// SpawnChild creates a nested child Universe inside this Universe.
 func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	if err := validateName(spec.Name); err != nil {
 		return nil, err
@@ -187,9 +230,6 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		if err := validateName(spec.Package); err != nil {
 			return nil, fmt.Errorf("%w: invalid package name %q", ErrInvalidName, spec.Package)
 		}
-	}
-	if err := spec.Resources.Validate(); err != nil {
-		return nil, err
 	}
 
 	u.mu.Lock()
@@ -201,17 +241,6 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		u.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
-	if err := u.alloc.Allocate(spec.Resources); err != nil {
-		u.mu.Unlock()
-		return nil, err
-	}
-
-	childAlloc, err := alloc.New(spec.Resources)
-	if err != nil {
-		u.alloc.Release(spec.Resources)
-		u.mu.Unlock()
-		return nil, err
-	}
 
 	spawner := u.spawner
 	cmdCopy := append([]string(nil), spec.Command...)
@@ -222,7 +251,6 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		rootFS:   spec.RootFS,
 		pkg:      spec.Package,
 		parent:   u,
-		alloc:    childAlloc,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		spawner:  spawner,
@@ -245,8 +273,6 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 			child.mu.Lock()
 			child.state = StateStopped
 			child.mu.Unlock()
-
-			u.alloc.Release(spec.Resources)
 			return nil, err
 		}
 
@@ -265,52 +291,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	return child, nil
 }
 
-// UpdateResources adjusts this Universe's resource limits while preserving parent and child conservation invariants.
-func (u *Universe) UpdateResources(newRes alloc.Resources) error {
-	if err := newRes.Validate(); err != nil {
-		return err
-	}
-
-	cur := u.alloc.Total()
-	if u.parent != nil {
-		var add alloc.Resources
-		if newRes.MemoryBytes > cur.MemoryBytes {
-			add.MemoryBytes = newRes.MemoryBytes - cur.MemoryBytes
-		}
-		if newRes.CPUMilli > cur.CPUMilli {
-			add.CPUMilli = newRes.CPUMilli - cur.CPUMilli
-		}
-		if add.MemoryBytes > 0 || add.CPUMilli > 0 {
-			if err := u.parent.alloc.AllocateDelta(add.MemoryBytes, add.CPUMilli); err != nil {
-				return err
-			}
-			if err := u.alloc.Resize(newRes); err != nil {
-				u.parent.alloc.Release(add)
-				return err
-			}
-		} else {
-			if err := u.alloc.Resize(newRes); err != nil {
-				return err
-			}
-		}
-
-		var rel alloc.Resources
-		if cur.MemoryBytes > newRes.MemoryBytes {
-			rel.MemoryBytes = cur.MemoryBytes - newRes.MemoryBytes
-		}
-		if cur.CPUMilli > newRes.CPUMilli {
-			rel.CPUMilli = cur.CPUMilli - newRes.CPUMilli
-		}
-		if rel.MemoryBytes > 0 || rel.CPUMilli > 0 {
-			u.parent.alloc.Release(rel)
-		}
-		return nil
-	}
-
-	return u.alloc.Resize(newRes)
-}
-
-// Kill terminates this Universe and cascades teardown to all descendants, reclaiming resources to its parent.
+// Kill terminates this Universe and cascades teardown to all descendants.
 func (u *Universe) Kill() error {
 	u.mu.Lock()
 	if u.state == StateStopped {
@@ -325,7 +306,6 @@ func (u *Universe) Kill() error {
 	proc := u.proc
 	parent := u.parent
 	name := u.name
-	ownTotal := u.alloc.Total()
 	u.mu.Unlock()
 
 	var firstErr error
@@ -343,7 +323,6 @@ func (u *Universe) Kill() error {
 		parent.mu.Lock()
 		delete(parent.children, name)
 		parent.mu.Unlock()
-		parent.alloc.Release(ownTotal)
 	}
 	return firstErr
 }
@@ -363,17 +342,11 @@ func (u *Universe) Status() string {
 	}
 	u.mu.RUnlock()
 
-	tot := u.alloc.Total()
-	avail := u.alloc.Available()
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "name=%s\n", name)
 	fmt.Fprintf(&sb, "path=%s\n", u.Path())
 	fmt.Fprintf(&sb, "state=%s\n", state)
 	fmt.Fprintf(&sb, "pid=%d\n", pid)
-	fmt.Fprintf(&sb, "mem=%s\n", alloc.FormatMemory(tot.MemoryBytes))
-	fmt.Fprintf(&sb, "cpu=%s\n", alloc.FormatCPU(tot.CPUMilli))
-	fmt.Fprintf(&sb, "avail_mem=%s\n", alloc.FormatMemory(avail.MemoryBytes))
-	fmt.Fprintf(&sb, "avail_cpu=%s\n", alloc.FormatCPU(avail.CPUMilli))
 	fmt.Fprintf(&sb, "universes=%d\n", childCount)
 	if rootFS != "" {
 		fmt.Fprintf(&sb, "rootfs=%s\n", rootFS)
@@ -416,8 +389,7 @@ func ParseStatusPID(status string) (int, error) {
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:
-//   - spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<exec args...>]
-//   - limit [mem=<size>] [cpu=<quota>]
+//   - spawn <name> [pkg=<name>] [rootfs=<path>] [cmd=<exec args...>]
 //   - kill
 func (u *Universe) ExecCtl(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
@@ -442,24 +414,12 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 
 	case "spawn":
 		if len(fields) < 2 {
-			return "", fmt.Errorf("%w: usage: spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<...>]", ErrInvalidCommand)
+			return "", fmt.Errorf("%w: usage: spawn <name> [pkg=<name>] [rootfs=<path>] [cmd=<...>]", ErrInvalidCommand)
 		}
 		spec := Spec{Name: fields[1]}
 		for i := 2; i < len(fields); i++ {
 			tok := fields[i]
 			switch {
-			case strings.HasPrefix(tok, "mem="):
-				v, err := alloc.ParseMemory(strings.TrimPrefix(tok, "mem="))
-				if err != nil {
-					return "", err
-				}
-				spec.Resources.MemoryBytes = v
-			case strings.HasPrefix(tok, "cpu="):
-				v, err := alloc.ParseCPU(strings.TrimPrefix(tok, "cpu="))
-				if err != nil {
-					return "", err
-				}
-				spec.Resources.CPUMilli = v
 			case strings.HasPrefix(tok, "pkg="):
 				spec.Package = strings.TrimPrefix(tok, "pkg=")
 			case strings.HasPrefix(tok, "rootfs="):
@@ -480,38 +440,6 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("spawned %s\n", child.Path()), nil
-
-	case "limit":
-		cur := u.Resources()
-		updated := cur
-		changed := false
-		for _, tok := range fields[1:] {
-			switch {
-			case strings.HasPrefix(tok, "mem="):
-				v, err := alloc.ParseMemory(strings.TrimPrefix(tok, "mem="))
-				if err != nil {
-					return "", err
-				}
-				updated.MemoryBytes = v
-				changed = true
-			case strings.HasPrefix(tok, "cpu="):
-				v, err := alloc.ParseCPU(strings.TrimPrefix(tok, "cpu="))
-				if err != nil {
-					return "", err
-				}
-				updated.CPUMilli = v
-				changed = true
-			default:
-				return "", fmt.Errorf("%w: unknown limit argument %q", ErrInvalidCommand, tok)
-			}
-		}
-		if !changed {
-			return "", fmt.Errorf("%w: usage: limit [mem=<size>] [cpu=<quota>]", ErrInvalidCommand)
-		}
-		if err := u.UpdateResources(updated); err != nil {
-			return "", err
-		}
-		return "ok\n", nil
 
 	default:
 		return "", fmt.Errorf("%w: unknown verb %q", ErrInvalidCommand, verb)

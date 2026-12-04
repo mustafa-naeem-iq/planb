@@ -5,22 +5,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"planb/internal/alloc"
 	"planb/internal/runtime"
 )
 
-func TestCgroupV2FormattingAndApply(t *testing.T) {
-	if got := runtime.CPUMaxString(300); got != "30000 100000" {
-		t.Fatalf("CPUMaxString(300) = %q, want %q", got, "30000 100000")
-	}
-	if got := runtime.CPUMaxString(1500); got != "150000 100000" {
-		t.Fatalf("CPUMaxString(1500) = %q, want %q", got, "150000 100000")
-	}
-
+func TestAttachCgroupAndReadUsage(t *testing.T) {
 	tmp := t.TempDir()
 
 	// Pre-create ancestor cgroup.subtree_control files to simulate real cgroup2fs delegation.
-	for _, rel := range []string{"", "root", "root/rails"} {
+	for _, rel := range []string{"", "root", "root/outer"} {
 		dir := filepath.Join(tmp, filepath.FromSlash(rel))
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
@@ -30,41 +22,52 @@ func TestCgroupV2FormattingAndApply(t *testing.T) {
 		}
 	}
 
-	r := alloc.Resources{
-		MemoryBytes: 256 * alloc.MiB,
-		CPUMilli:    200,
-	}
-	if err := runtime.ApplyCgroupLimits(tmp, "root/rails/python", r, 4242); err != nil {
-		t.Fatalf("ApplyCgroupLimits failed: %v", err)
+	if err := runtime.AttachCgroup(tmp, "root/outer/inner", 4242); err != nil {
+		t.Fatalf("AttachCgroup failed: %v", err)
 	}
 
-	cgDir := filepath.Join(tmp, "root", "rails", "python")
-	checkFile := func(dir, name, want string) {
-		t.Helper()
-		raw, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			t.Fatalf("read %s/%s: %v", dir, name, err)
+	cgDir := filepath.Join(tmp, "root", "outer", "inner")
+
+	// Dynamic model must NOT write static memory.max or cpu.max caps.
+	if _, err := os.Stat(filepath.Join(cgDir, "memory.max")); err == nil {
+		t.Fatalf("unexpected memory.max written in dynamic mode")
+	}
+	if _, err := os.Stat(filepath.Join(cgDir, "cpu.max")); err == nil {
+		t.Fatalf("unexpected cpu.max written in dynamic mode")
+	}
+
+	// Leaf process must live in <cgDir>/self/cgroup.procs.
+	gotProcs, err := os.ReadFile(filepath.Join(cgDir, "self", "cgroup.procs"))
+	if err != nil || string(gotProcs) != "4242\n" {
+		t.Fatalf("self/cgroup.procs = %q (%v), want 4242\\n", string(gotProcs), err)
+	}
+
+	// Ancestor cgroup.subtree_control files must enable cpu and memory accounting/delegation.
+	for _, rel := range []string{"", "root", "root/outer"} {
+		got, err := os.ReadFile(filepath.Join(tmp, filepath.FromSlash(rel), "cgroup.subtree_control"))
+		if err != nil || string(got) != "+cpu +memory\n" {
+			t.Fatalf("%s/cgroup.subtree_control = %q (%v)", rel, string(got), err)
 		}
-		if string(raw) != want {
-			t.Fatalf("%s/%s = %q, want %q", dir, name, string(raw), want)
-		}
 	}
 
-	checkFile(cgDir, "memory.max", "268435456\n")
-	checkFile(cgDir, "cpu.max", "20000 100000\n")
-
-	// Leaf process must live in <cgDir>/self/cgroup.procs (No Internal Process Constraint).
-	if _, err := os.Stat(filepath.Join(cgDir, "cgroup.procs")); err == nil {
-		t.Fatalf("expected no direct cgroup.procs in non-leaf %s", cgDir)
+	// Simulate kernel cgroup2fs memory.current and cpu.stat rollups under root/outer.
+	outerDir := filepath.Join(tmp, "root", "outer")
+	if err := os.WriteFile(filepath.Join(outerDir, "memory.current"), []byte("31457280\n"), 0644); err != nil {
+		t.Fatalf("write memory.current: %v", err)
 	}
-	checkFile(filepath.Join(cgDir, "self"), "cgroup.procs", "4242\n")
-
-	// Ancestor cgroup.subtree_control files must enable cpu and memory delegation.
-	for _, rel := range []string{"", "root", "root/rails"} {
-		checkFile(filepath.Join(tmp, filepath.FromSlash(rel)), "cgroup.subtree_control", "+cpu +memory\n")
+	if err := os.WriteFile(filepath.Join(outerDir, "cpu.stat"), []byte("usage_usec 12500\nuser_usec 10000\nsystem_usec 2500\n"), 0644); err != nil {
+		t.Fatalf("write cpu.stat: %v", err)
 	}
 
-	// CleanupCgroup removes empty leaf/self and target directory (matches cgroup2fs rmdir semantics).
+	memBytes, cpuUsec, err := runtime.ReadCgroupUsage(tmp, "root/outer")
+	if err != nil {
+		t.Fatalf("ReadCgroupUsage failed: %v", err)
+	}
+	if memBytes != 31457280 || cpuUsec != 12500 {
+		t.Fatalf("ReadCgroupUsage = (%d, %d), want (31457280, 12500)", memBytes, cpuUsec)
+	}
+
+	// CleanupCgroup removes empty leaf/self and target directory.
 	emptyDir := filepath.Join(tmp, "empty", "self")
 	if err := os.MkdirAll(emptyDir, 0755); err != nil {
 		t.Fatalf("mkdir %s: %v", emptyDir, err)

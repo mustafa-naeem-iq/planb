@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
@@ -19,10 +18,7 @@ const (
 	kindUniverseDir nodeKind = iota
 	kindCtlFile
 	kindStatusFile
-	kindLimitsDir
-	kindLimitMemFile
-	kindLimitCPUFile
-	kindLimitAvailFile
+	kindUsageFile
 	kindUniversesDir
 	kindSrvDir
 	kindSrvFile
@@ -37,17 +33,12 @@ type vnode struct {
 }
 
 func (n *vnode) isWritable() bool {
-	switch n.kind {
-	case kindCtlFile, kindLimitMemFile, kindLimitCPUFile:
-		return true
-	default:
-		return false
-	}
+	return n.kind == kindCtlFile
 }
 
 func (n *vnode) isDir() bool {
 	switch n.kind {
-	case kindUniverseDir, kindLimitsDir, kindUniversesDir, kindSrvDir:
+	case kindUniverseDir, kindUniversesDir, kindSrvDir:
 		return true
 	default:
 		return false
@@ -66,16 +57,11 @@ func (n *vnode) qid() Qid {
 func (n *vnode) readBytes() []byte {
 	switch n.kind {
 	case kindCtlFile:
-		return []byte("commands: spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<...>] | limit [mem=<size>] [cpu=<quota>] | kill\n")
+		return []byte("commands: spawn <name> [pkg=<name>] [rootfs=<path>] [cmd=<...>] | kill\n")
 	case kindStatusFile:
 		return []byte(n.universe.Status())
-	case kindLimitMemFile:
-		return []byte(alloc.FormatMemory(n.universe.Resources().MemoryBytes) + "\n")
-	case kindLimitCPUFile:
-		return []byte(alloc.FormatCPU(n.universe.Resources().CPUMilli) + "\n")
-	case kindLimitAvailFile:
-		a := n.universe.Available()
-		return []byte(fmt.Sprintf("mem=%s\ncpu=%s\n", alloc.FormatMemory(a.MemoryBytes), alloc.FormatCPU(a.CPUMilli)))
+	case kindUsageFile:
+		return []byte(n.universe.UsageText())
 	case kindSrvFile:
 		svcs := n.universe.Services()
 		return []byte(svcs[n.svcName] + "\n")
@@ -90,22 +76,6 @@ func (n *vnode) writeBytes(data []byte) error {
 	case kindCtlFile:
 		_, err := n.universe.ExecCtl(text)
 		return err
-	case kindLimitMemFile:
-		mem, err := alloc.ParseMemory(text)
-		if err != nil {
-			return err
-		}
-		cur := n.universe.Resources()
-		cur.MemoryBytes = mem
-		return n.universe.UpdateResources(cur)
-	case kindLimitCPUFile:
-		cpu, err := alloc.ParseCPU(text)
-		if err != nil {
-			return err
-		}
-		cur := n.universe.Resources()
-		cur.CPUMilli = cpu
-		return n.universe.UpdateResources(cur)
 	default:
 		return errors.New("permission denied: read-only file")
 	}
@@ -118,8 +88,7 @@ func (n *vnode) stat() Stat {
 	if n.isDir() {
 		mode = DMDIR | 0555
 	} else {
-		switch n.kind {
-		case kindCtlFile, kindLimitMemFile, kindLimitCPUFile:
+		if n.kind == kindCtlFile {
 			mode = 0666
 		}
 		length = uint64(len(n.readBytes()))
@@ -146,16 +115,10 @@ func (n *vnode) children() []*vnode {
 	case kindUniverseDir:
 		return []*vnode{
 			{kind: kindCtlFile, universe: n.universe, name: "ctl", parent: n},
-			{kind: kindLimitsDir, universe: n.universe, name: "limits", parent: n},
 			{kind: kindSrvDir, universe: n.universe, name: "srv", parent: n},
 			{kind: kindStatusFile, universe: n.universe, name: "status", parent: n},
 			{kind: kindUniversesDir, universe: n.universe, name: "universes", parent: n},
-		}
-	case kindLimitsDir:
-		return []*vnode{
-			{kind: kindLimitAvailFile, universe: n.universe, name: "available", parent: n},
-			{kind: kindLimitCPUFile, universe: n.universe, name: "cpu", parent: n},
-			{kind: kindLimitMemFile, universe: n.universe, name: "memory", parent: n},
+			{kind: kindUsageFile, universe: n.universe, name: "usage", parent: n},
 		}
 	case kindUniversesDir:
 		kids := n.universe.Children()

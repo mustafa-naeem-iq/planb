@@ -169,7 +169,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	var appliedCgroupRoot string
 	if s.CgroupRoot != "" && !s.Rootless {
-		if err := ApplyCgroupLimits(s.CgroupRoot, spec.CgroupPath, spec.Resources, cmd.Process.Pid); err != nil {
+		if err := AttachCgroup(s.CgroupRoot, spec.CgroupPath, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
@@ -186,6 +186,21 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		overlayBase: overlayBase,
 		uniListener: uniListener,
 		uniSock:     uniSock,
+	}, nil
+}
+
+// Usage reads live bottom-up cgroups v2 memory and CPU usage for cgroupPath (self + descendants).
+func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
+	if s.CgroupRoot == "" || s.Rootless {
+		return universe.Usage{}, nil
+	}
+	memBytes, cpuUsec, err := ReadCgroupUsage(s.CgroupRoot, cgroupPath)
+	if err != nil {
+		return universe.Usage{}, err
+	}
+	return universe.Usage{
+		MemoryBytes: memBytes,
+		CPUUsec:     cpuUsec,
 	}, nil
 }
 

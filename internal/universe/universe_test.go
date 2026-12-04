@@ -6,7 +6,6 @@ import (
 	"sync"
 	"testing"
 
-	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
@@ -28,6 +27,7 @@ type fakeSpawner struct {
 	mu      sync.Mutex
 	nextPID int
 	spawned map[string]*fakeProc
+	usages  map[string]universe.Usage
 	failOn  string
 }
 
@@ -35,6 +35,7 @@ func newFakeSpawner() *fakeSpawner {
 	return &fakeSpawner{
 		nextPID: 100,
 		spawned: make(map[string]*fakeProc),
+		usages:  make(map[string]universe.Usage),
 	}
 }
 
@@ -53,23 +54,23 @@ func (s *fakeSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	return p, nil
 }
 
-func TestRecursiveUniverseNestingAndResourceReclamation(t *testing.T) {
+func (s *fakeSpawner) Usage(cgroupPath string) (universe.Usage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usages[cgroupPath], nil
+}
+
+func TestRecursiveUniverseNestingAndCascadeKill(t *testing.T) {
 	spawner := newFakeSpawner()
 
-	// Root universe: 2G RAM, 100% CPU
-	root, err := universe.NewRoot("root", alloc.Resources{
-		MemoryBytes: 2 * alloc.GiB,
-		CPUMilli:    1000,
-	}, spawner)
+	root, err := universe.NewRoot("root", spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
-	// Level 1: rails universe carved from root (1G RAM, 50% CPU)
 	rails, err := root.SpawnChild(universe.Spec{
-		Name:      "rails",
-		Command:   []string{"/usr/bin/ruby", "server.rb"},
-		Resources: alloc.Resources{MemoryBytes: 1 * alloc.GiB, CPUMilli: 500},
+		Name:    "rails",
+		Command: []string{"/usr/bin/ruby", "server.rb"},
 	})
 	if err != nil {
 		t.Fatalf("SpawnChild rails failed: %v", err)
@@ -78,11 +79,9 @@ func TestRecursiveUniverseNestingAndResourceReclamation(t *testing.T) {
 		t.Fatalf("rails.Path() = %q, want root/rails", rails.Path())
 	}
 
-	// Level 2: python universe carved from rails (256M RAM, 20% CPU)
 	py, err := rails.SpawnChild(universe.Spec{
-		Name:      "python",
-		Command:   []string{"/usr/bin/python3", "worker.py"},
-		Resources: alloc.Resources{MemoryBytes: 256 * alloc.MiB, CPUMilli: 200},
+		Name:    "python",
+		Command: []string{"/usr/bin/python3", "worker.py"},
 	})
 	if err != nil {
 		t.Fatalf("SpawnChild python failed: %v", err)
@@ -91,22 +90,7 @@ func TestRecursiveUniverseNestingAndResourceReclamation(t *testing.T) {
 		t.Fatalf("py.Path() = %q, want root/rails/python", py.Path())
 	}
 
-	// Level 3: grandchild universe cannot exceed python's remaining allocation
-	_, err = py.SpawnChild(universe.Spec{
-		Name:      "overflow",
-		Resources: alloc.Resources{MemoryBytes: 512 * alloc.MiB, CPUMilli: 100},
-	})
-	if !errors.Is(err, alloc.ErrInsufficientMemory) {
-		t.Fatalf("expected ErrInsufficientMemory for grandchild overflow, got %v", err)
-	}
-
-	// Verify rails remaining allocation: 768M RAM, 30% CPU
-	railsAvail := rails.Available()
-	if railsAvail.MemoryBytes != 768*alloc.MiB || railsAvail.CPUMilli != 300 {
-		t.Fatalf("rails available = %+v, want 768M / 300m", railsAvail)
-	}
-
-	// Kill rails -> must cascade kill python and reclaim rails resources to root
+	// Kill rails -> must cascade kill python and remove rails from root
 	if err := rails.Kill(); err != nil {
 		t.Fatalf("rails.Kill failed: %v", err)
 	}
@@ -119,42 +103,37 @@ func TestRecursiveUniverseNestingAndResourceReclamation(t *testing.T) {
 	if _, exists := root.Child("rails"); exists {
 		t.Fatalf("expected rails to be removed from root children after Kill")
 	}
-	if got := root.Available(); got != root.Resources() {
-		t.Fatalf("expected full resources reclaimed to root, got %+v != %+v", got, root.Resources())
-	}
 }
 
-func TestSpawnFailureReleasesResources(t *testing.T) {
+func TestSpawnFailureRollsBackChildRegistration(t *testing.T) {
 	spawner := newFakeSpawner()
 	spawner.failOn = "broken"
 
-	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 1 * alloc.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
 	_, err = root.SpawnChild(universe.Spec{
-		Name:      "broken",
-		Command:   []string{"/bin/false"},
-		Resources: alloc.Resources{MemoryBytes: 512 * alloc.MiB, CPUMilli: 500},
+		Name:    "broken",
+		Command: []string{"/bin/false"},
 	})
 	if err == nil {
 		t.Fatalf("expected spawn error")
 	}
-	if got := root.Available(); got != root.Resources() {
-		t.Fatalf("resources leaked on spawn failure: available=%+v, total=%+v", got, root.Resources())
+	if _, exists := root.Child("broken"); exists {
+		t.Fatalf("failed spawn left child registered")
 	}
 }
 
 func TestExecCtlProtocol(t *testing.T) {
 	spawner := newFakeSpawner()
-	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 2 * alloc.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
-	// Spawn via Plan 9 ctl string
-	if _, err := root.ExecCtl("spawn nano mem=256M cpu=20% cmd=/usr/bin/nano notes.txt"); err != nil {
+	if _, err := root.ExecCtl("spawn nano cmd=/usr/bin/nano notes.txt"); err != nil {
 		t.Fatalf("ExecCtl spawn failed: %v", err)
 	}
 
@@ -167,22 +146,14 @@ func TestExecCtlProtocol(t *testing.T) {
 	}
 
 	// Recursive nano inside nano via ctl!
-	if _, err := nanoUni.ExecCtl("spawn nano2 mem=128M cpu=10% cmd=/usr/bin/nano inner.txt"); err != nil {
+	if _, err := nanoUni.ExecCtl("spawn nano2 cmd=/usr/bin/nano inner.txt"); err != nil {
 		t.Fatalf("ExecCtl nested spawn failed: %v", err)
 	}
 	if _, ok := nanoUni.Child("nano2"); !ok {
 		t.Fatalf("expected nested child 'nano2' inside 'nano'")
 	}
 
-	// Resize nano up within root's headroom
-	if _, err := nanoUni.ExecCtl("limit mem=512M cpu=25%"); err != nil {
-		t.Fatalf("ExecCtl limit failed: %v", err)
-	}
-	if nanoUni.Resources().MemoryBytes != 512*alloc.MiB || nanoUni.Resources().CPUMilli != 250 {
-		t.Fatalf("unexpected resized resources: %+v", nanoUni.Resources())
-	}
-
-	// Kill nano via ctl -> reclaims everything back to root
+	// Kill nano via ctl
 	if _, err := nanoUni.ExecCtl("kill"); err != nil {
 		t.Fatalf("ExecCtl kill failed: %v", err)
 	}
@@ -193,13 +164,12 @@ func TestExecCtlProtocol(t *testing.T) {
 
 func TestExecCtlQuotedArgsAndPackage(t *testing.T) {
 	spawner := newFakeSpawner()
-	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 2 * alloc.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
-	// Single quotes inside cmd= and pkg=
-	if _, err := root.ExecCtl(`spawn py mem=128M cpu=20% pkg=python cmd=python3 -c 'print(40+2)'`); err != nil {
+	if _, err := root.ExecCtl(`spawn py pkg=python cmd=python3 -c 'print(40+2)'`); err != nil {
 		t.Fatalf("ExecCtl quoted spawn failed: %v", err)
 	}
 	py, ok := root.Child("py")
@@ -223,8 +193,7 @@ func TestExecCtlQuotedArgsAndPackage(t *testing.T) {
 		t.Fatalf("expected Status() to contain pkg=python, got:\n%s", py.Status())
 	}
 
-	// Double quotes with embedded spaces and escaped quotes
-	if _, err := root.ExecCtl(`spawn sh1 mem=64M cpu=10% cmd=/bin/sh -c "echo \"hello world\""`); err != nil {
+	if _, err := root.ExecCtl(`spawn sh1 cmd=/bin/sh -c "echo \"hello world\""`); err != nil {
 		t.Fatalf("ExecCtl double-quoted spawn failed: %v", err)
 	}
 	sh1, ok := root.Child("sh1")
@@ -237,9 +206,38 @@ func TestExecCtlQuotedArgsAndPackage(t *testing.T) {
 		t.Fatalf("sh1.Command() = %#v, want %#v", gotSh, wantSh)
 	}
 
-	// Unterminated quote must return ErrInvalidCommand
-	if _, err := root.ExecCtl(`spawn bad mem=64M cpu=10% cmd=python3 -c 'unterminated`); !errors.Is(err, universe.ErrInvalidCommand) {
+	if _, err := root.ExecCtl(`spawn bad cmd=python3 -c 'unterminated`); !errors.Is(err, universe.ErrInvalidCommand) {
 		t.Fatalf("expected ErrInvalidCommand on unterminated quote, got %v", err)
+	}
+}
+
+func TestUniverseDynamicUsage(t *testing.T) {
+	spawner := newFakeSpawner()
+	spawner.usages["root/outer"] = universe.Usage{MemoryBytes: 30 * 1024 * 1024, CPUUsec: 12500}
+	spawner.usages["root/outer/inner"] = universe.Usage{MemoryBytes: 20 * 1024 * 1024, CPUUsec: 8000}
+
+	root, err := universe.NewRoot("root", spawner)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	outer, err := root.SpawnChild(universe.Spec{Name: "outer", Command: []string{"python3"}})
+	if err != nil {
+		t.Fatalf("SpawnChild outer: %v", err)
+	}
+	inner, err := outer.SpawnChild(universe.Spec{Name: "inner", Command: []string{"python3"}})
+	if err != nil {
+		t.Fatalf("SpawnChild inner: %v", err)
+	}
+
+	if got := outer.Usage(); got.MemoryBytes != 30*1024*1024 || got.CPUUsec != 12500 {
+		t.Fatalf("outer.Usage() = %+v", got)
+	}
+	if got := inner.Usage(); got.MemoryBytes != 20*1024*1024 || got.CPUUsec != 8000 {
+		t.Fatalf("inner.Usage() = %+v", got)
+	}
+	txt := outer.UsageText()
+	if !strings.Contains(txt, "mem_bytes=31457280\n") || !strings.Contains(txt, "mem=30M\n") || !strings.Contains(txt, "cpu_usec=12500\n") {
+		t.Fatalf("unexpected UsageText:\n%s", txt)
 	}
 }
 

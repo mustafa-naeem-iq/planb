@@ -9,27 +9,10 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"planb/internal/alloc"
 	"planb/internal/universe"
 )
 
-const defaultCgroupPeriodUS = 100000
-
 var ErrLinuxRequired = errors.New("runtime: real namespace/cgroup isolation requires Linux (use --dry-run on macOS to explore the 9P universe tree)")
-
-// CPUMaxString formats a CPUMilli value (1000 = 100% of one core) into cgroups v2 cpu.max format.
-func CPUMaxString(cpuMilli uint64) string {
-	quota := cpuMilli * 100 // 1000m -> 100000us per 100000us period
-	if quota == 0 {
-		quota = 1000
-	}
-	return fmt.Sprintf("%d %d", quota, defaultCgroupPeriodUS)
-}
-
-// MemoryMaxString formats bytes into cgroups v2 memory.max format.
-func MemoryMaxString(memBytes uint64) string {
-	return strconv.FormatUint(memBytes, 10)
-}
 
 func enableSubtreeControl(dir string) error {
 	p := filepath.Join(dir, "cgroup.subtree_control")
@@ -42,9 +25,10 @@ func enableSubtreeControl(dir string) error {
 	return nil
 }
 
-// ApplyCgroupLimits writes memory.max, cpu.max, delegates controllers down the tree,
-// and attaches pid to a leaf "self" sub-cgroup to satisfy the cgroups v2 no-internal-process constraint.
-func ApplyCgroupLimits(baseDir, relPath string, r alloc.Resources, pid int) error {
+// AttachCgroup ensures the hierarchical cgroups v2 tree exists with cpu+memory accounting
+// enabled down all ancestors and attaches pid to <baseDir>/<relPath>/self/cgroup.procs
+// without imposing static memory.max or cpu.max caps.
+func AttachCgroup(baseDir, relPath string, pid int) error {
 	if err := os.MkdirAll(baseDir, 0755); err != nil {
 		return fmt.Errorf("cgroup mkdir %s: %w", baseDir, err)
 	}
@@ -64,13 +48,6 @@ func ApplyCgroupLimits(baseDir, relPath string, r alloc.Resources, pid int) erro
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(cur, "memory.max"), []byte(MemoryMaxString(r.MemoryBytes)+"\n"), 0644); err != nil {
-		return fmt.Errorf("cgroup memory.max: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(cur, "cpu.max"), []byte(CPUMaxString(r.CPUMilli)+"\n"), 0644); err != nil {
-		return fmt.Errorf("cgroup cpu.max: %w", err)
-	}
-
 	if pid > 0 {
 		_ = enableSubtreeControl(cur)
 		leafDir := filepath.Join(cur, "self")
@@ -82,6 +59,35 @@ func ApplyCgroupLimits(baseDir, relPath string, r alloc.Resources, pid int) erro
 		}
 	}
 	return nil
+}
+
+// ReadCgroupUsage reads bottom-up cgroups v2 memory.current and cpu.stat usage_usec
+// (which automatically include self + all descendant Universes).
+func ReadCgroupUsage(baseDir, relPath string) (memBytes uint64, cpuUsec uint64, err error) {
+	dir := filepath.Join(baseDir, filepath.FromSlash(relPath))
+
+	memRaw, err := os.ReadFile(filepath.Join(dir, "memory.current"))
+	if err != nil {
+		return 0, 0, err
+	}
+	memBytes, err = strconv.ParseUint(strings.TrimSpace(string(memRaw)), 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("cgroup parse memory.current: %w", err)
+	}
+
+	cpuRaw, err := os.ReadFile(filepath.Join(dir, "cpu.stat"))
+	if err == nil {
+		for _, line := range strings.Split(string(cpuRaw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == "usage_usec" {
+				if v, perr := strconv.ParseUint(fields[1], 10, 64); perr == nil {
+					cpuUsec = v
+				}
+				break
+			}
+		}
+	}
+	return memBytes, cpuUsec, nil
 }
 
 // CleanupCgroup removes the leaf "self" sub-cgroup and target cgroup directory (best-effort).
