@@ -4,22 +4,27 @@ package runtime
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"syscall"
 
+	"planb/internal/fs9p"
 	"planb/internal/store"
 	"planb/internal/universe"
 )
 
-// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits
-// and optional overlayfs + pivot_root isolation for hermetic store packages.
+// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits,
+// optional overlayfs + pivot_root isolation for hermetic store packages, and a scoped /universe 9P mount.
 type LinuxSpawner struct {
 	CgroupRoot string
 	StoreDir   string
 	WorkDir    string
 	Rootless   bool
+	sockSeq    atomic.Int64
 }
 
 func NewLinuxSpawner(cgroupRoot, storeDir, workDir string, rootless bool) (*LinuxSpawner, error) {
@@ -45,6 +50,8 @@ type linuxProcess struct {
 	cgroupRoot  string
 	cgroupPath  string
 	overlayBase string
+	uniListener net.Listener
+	uniSock     string
 }
 
 func (p *linuxProcess) PID() int {
@@ -60,6 +67,12 @@ func (p *linuxProcess) Kill() error {
 	}
 	err := p.cmd.Process.Kill()
 	_, _ = p.cmd.Process.Wait()
+	if p.uniListener != nil {
+		_ = p.uniListener.Close()
+	}
+	if p.uniSock != "" {
+		_ = os.Remove(p.uniSock)
+	}
 	CleanupCgroup(p.cgroupRoot, p.cgroupPath)
 	CleanupOverlay(p.overlayBase)
 	return err
@@ -83,12 +96,48 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		overlayBase, _, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
 	}
 
+	var uniListener net.Listener
+	var uniSock string
+	if spec.Self != nil && (pkgLower != "" || spec.RootFS != "") {
+		socksDir := filepath.Join(s.WorkDir, "socks")
+		if err := os.MkdirAll(socksDir, 0755); err != nil {
+			return nil, fmt.Errorf("runtime: mkdir socks: %w", err)
+		}
+		uniSock = ShortSockPath(s.WorkDir, s.sockSeq.Add(1))
+		_ = os.Remove(uniSock)
+		ln, err := net.Listen("unix", uniSock)
+		if err != nil {
+			return nil, fmt.Errorf("runtime: listen universe 9p socket: %w", err)
+		}
+		uniListener = ln
+		srv := fs9p.NewServer(spec.Self)
+		go func() {
+			err := srv.Serve(ln)
+			if err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
+				fmt.Fprintf(os.Stderr, "planb: 9p server %s error: %v\n", spec.Name, err)
+			}
+		}()
+	}
+
+	cleanupOnFail := func() {
+		if uniListener != nil {
+			_ = uniListener.Close()
+		}
+		if uniSock != "" {
+			_ = os.Remove(uniSock)
+		}
+		CleanupOverlay(overlayBase)
+	}
+
 	args := []string{"init-child", "--name", spec.Name}
 	if spec.RootFS != "" {
 		args = append(args, "--rootfs", spec.RootFS)
 	}
 	if pkgLower != "" {
 		args = append(args, "--pkg-lower", pkgLower, "--overlay-base", overlayBase)
+	}
+	if uniSock != "" {
+		args = append(args, "--universe-sock", uniSock)
 	}
 	args = append(args, "--")
 	args = append(args, spec.Command...)
@@ -114,7 +163,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	cmd.SysProcAttr = attr
 
 	if err := cmd.Start(); err != nil {
-		CleanupOverlay(overlayBase)
+		cleanupOnFail()
 		return nil, fmt.Errorf("runtime: start child %q: %w", spec.Name, err)
 	}
 
@@ -124,7 +173,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
-			CleanupOverlay(overlayBase)
+			cleanupOnFail()
 			return nil, err
 		}
 		appliedCgroupRoot = s.CgroupRoot
@@ -135,11 +184,13 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		cgroupRoot:  appliedCgroupRoot,
 		cgroupPath:  spec.CgroupPath,
 		overlayBase: overlayBase,
+		uniListener: uniListener,
+		uniSock:     uniSock,
 	}, nil
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, uniSock string, command []string) error {
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
 	}
@@ -169,6 +220,15 @@ func InitChild(name, rootFS, pkgLower, overlayBase string, command []string) err
 
 	if rootFS != "" {
 		mountMinimalDev(rootFS)
+		if uniSock != "" {
+			uniDir := filepath.Join(rootFS, "universe")
+			if err := os.MkdirAll(uniDir, 0755); err != nil {
+				return fmt.Errorf("init-child: mkdir /universe: %w", err)
+			}
+			if err := syscall.Mount(uniSock, uniDir, "9p", 0, "trans=unix,version=9p2000,uname=planb"); err != nil {
+				return fmt.Errorf("init-child: mount /universe 9p: %w", err)
+			}
+		}
 		if err := pivotInto(rootFS); err != nil {
 			return fmt.Errorf("init-child: pivot_root: %w", err)
 		}
@@ -187,6 +247,19 @@ func InitChild(name, rootFS, pkgLower, overlayBase string, command []string) err
 		return fmt.Errorf("init-child: lookpath %q: %w", command[0], err)
 	}
 	return syscall.Exec(binPath, command, os.Environ())
+}
+
+// Enter attaches an interactive or one-shot command inside the target PID's Linux namespaces.
+func Enter(pid int, command []string) error {
+	nsenterPath, err := exec.LookPath("nsenter")
+	if err != nil {
+		return fmt.Errorf("runtime: nsenter not found: %w", err)
+	}
+	cmd := exec.Command(nsenterPath, BuildEnterArgs(pid, command)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 func mountMinimalDev(rootFS string) {

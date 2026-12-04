@@ -40,6 +40,8 @@ func main() {
 		err = cmdCat(os.Args[2:])
 	case "write":
 		err = cmdWrite(os.Args[2:])
+	case "enter":
+		err = cmdEnter(os.Args[2:])
 	case "init-child":
 		err = cmdInitChild(os.Args[2:])
 	default:
@@ -62,7 +64,8 @@ Usage:
   planb store [--store /var/lib/planb/store]
   planb ls    [--sock /tmp/planb.sock] <path>
   planb cat   [--sock /tmp/planb.sock] <path>
-  planb write [--sock /tmp/planb.sock] <path> <text...>`)
+  planb write [--sock /tmp/planb.sock] <path> <text...>
+  planb enter [--sock /tmp/planb.sock] <universe-path> [cmd...]`)
 }
 
 func cmdServe(args []string) error {
@@ -273,14 +276,56 @@ func cmdWrite(args []string) error {
 	return cli.WriteFile(path, []byte(payload))
 }
 
+func cmdEnter(args []string) error {
+	fs := flag.NewFlagSet("enter", flag.ContinueOnError)
+	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: planb enter [--sock path] <universe-path> [cmd...]")
+	}
+
+	target := strings.TrimRight(fs.Arg(0), "/")
+	if target == "" {
+		target = "/"
+	}
+	statusPath := target + "/status"
+	if target == "/" {
+		statusPath = "/status"
+	}
+
+	cli, err := dialClient(*sock)
+	if err != nil {
+		return err
+	}
+	statusData, err := cli.ReadFile(statusPath)
+	_ = cli.Close()
+	if err != nil {
+		return err
+	}
+
+	pid, err := universe.ParseStatusPID(string(statusData))
+	if err != nil {
+		return err
+	}
+
+	cmdArgs := fs.Args()[1:]
+	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+	return runtime.Enter(pid, cmdArgs)
+}
+
 func cmdInitChild(args []string) error {
 	fs := flag.NewFlagSet("init-child", flag.ContinueOnError)
 	name := fs.String("name", "universe", "child universe hostname")
 	rootFS := fs.String("rootfs", "", "optional rootfs directory for pivot_root")
 	pkgLower := fs.String("pkg-lower", "", "read-only package store rootfs for overlayfs")
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
+	uniSock := fs.String("universe-sock", "", "scoped 9P2000 Unix socket mounted at /universe")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, fs.Args())
 }

@@ -33,6 +33,10 @@ sudo ./bin/planb-linux-arm64 serve --name root --mem 256M --cpu 100% --sock /tmp
 sudo mount -t 9p -o trans=unix,version=9p2000,uname=planb /tmp/planb.sock /mnt/planb
 
 # Spawn an isolated Python Universe via plain shell redirection
-echo "spawn py mem=128M cpu=20% pkg=python cmd=python3 -c 'print(40+2)'" > /mnt/planb/ctl
-cat /mnt/planb/universes/py/status
+echo "spawn outer mem=128M cpu=50% pkg=python cmd=python3 -c '...'" > /mnt/planb/ctl
+cat /mnt/planb/universes/outer/status
+
+# Inside 'outer', code can spawn 'inner' by writing directly to /universe/ctl,
+# and you can enter any running Universe interactively or with a command:
+sudo ./bin/planb-linux-arm64 enter /universes/outer/universes/inner -- /bin/sh
 ```

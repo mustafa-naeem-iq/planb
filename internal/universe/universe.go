@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -33,6 +34,7 @@ type Spec struct {
 	Package    string
 	Resources  alloc.Resources
 	CgroupPath string
+	Self       *Universe
 }
 
 // Process represents an OS-level process owned by a Universe.
@@ -212,19 +214,6 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	}
 
 	spawner := u.spawner
-	u.mu.Unlock()
-
-	spec.CgroupPath = u.Path() + "/" + spec.Name
-
-	var proc Process
-	if spawner != nil && len(spec.Command) > 0 {
-		proc, err = spawner.Spawn(spec)
-		if err != nil {
-			u.alloc.Release(spec.Resources)
-			return nil, err
-		}
-	}
-
 	cmdCopy := append([]string(nil), spec.Command...)
 	child := &Universe{
 		name:     spec.Name,
@@ -236,29 +225,42 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		alloc:    childAlloc,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
-		proc:     proc,
 		spawner:  spawner,
-	}
-
-	u.mu.Lock()
-	if u.state != StateRunning {
-		u.mu.Unlock()
-		if proc != nil {
-			_ = proc.Kill()
-		}
-		u.alloc.Release(spec.Resources)
-		return nil, ErrNotRunning
-	}
-	if _, exists := u.children[spec.Name]; exists {
-		u.mu.Unlock()
-		if proc != nil {
-			_ = proc.Kill()
-		}
-		u.alloc.Release(spec.Resources)
-		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
 	u.children[spec.Name] = child
 	u.mu.Unlock()
+
+	spec.Self = child
+	spec.CgroupPath = child.Path()
+
+	if spawner != nil && len(spec.Command) > 0 {
+		proc, err := spawner.Spawn(spec)
+		if err != nil {
+			u.mu.Lock()
+			if u.children[spec.Name] == child {
+				delete(u.children, spec.Name)
+			}
+			u.mu.Unlock()
+
+			child.mu.Lock()
+			child.state = StateStopped
+			child.mu.Unlock()
+
+			u.alloc.Release(spec.Resources)
+			return nil, err
+		}
+
+		child.mu.Lock()
+		stopped := child.state != StateRunning
+		if !stopped {
+			child.proc = proc
+		}
+		child.mu.Unlock()
+		if stopped && proc != nil {
+			_ = proc.Kill()
+			return nil, ErrNotRunning
+		}
+	}
 
 	return child, nil
 }
@@ -383,6 +385,34 @@ func (u *Universe) Status() string {
 		fmt.Fprintf(&sb, "cmd=%s\n", cmd)
 	}
 	return sb.String()
+}
+
+// ParseStatusPID extracts and validates the PID from a /status snapshot.
+func ParseStatusPID(status string) (int, error) {
+	var state string
+	var pid int
+	for _, line := range strings.Split(status, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "state":
+			state = v
+		case "pid":
+			n, err := strconv.Atoi(v)
+			if err == nil {
+				pid = n
+			}
+		}
+	}
+	if state != string(StateRunning) {
+		return 0, fmt.Errorf("%w (state=%q)", ErrNotRunning, state)
+	}
+	if pid <= 0 {
+		return 0, fmt.Errorf("universe: no running OS process (pid=%d)", pid)
+	}
+	return pid, nil
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:

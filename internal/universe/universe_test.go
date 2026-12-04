@@ -41,6 +41,9 @@ func newFakeSpawner() *fakeSpawner {
 func (s *fakeSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if spec.Self == nil || spec.Self.Name() != spec.Name || spec.Self.Path() != spec.CgroupPath {
+		return nil, errors.New("expected spec.Self populated before Spawner.Spawn")
+	}
 	if s.failOn != "" && spec.Name == s.failOn {
 		return nil, errors.New("simulated spawn failure")
 	}
@@ -237,5 +240,18 @@ func TestExecCtlQuotedArgsAndPackage(t *testing.T) {
 	// Unterminated quote must return ErrInvalidCommand
 	if _, err := root.ExecCtl(`spawn bad mem=64M cpu=10% cmd=python3 -c 'unterminated`); !errors.Is(err, universe.ErrInvalidCommand) {
 		t.Fatalf("expected ErrInvalidCommand on unterminated quote, got %v", err)
+	}
+}
+
+func TestParseStatusPID(t *testing.T) {
+	pid, err := universe.ParseStatusPID("name=py\nstate=running\npid=2391\n")
+	if err != nil || pid != 2391 {
+		t.Fatalf("ParseStatusPID valid = (%d, %v), want (2391, nil)", pid, err)
+	}
+	if _, err := universe.ParseStatusPID("name=py\nstate=stopped\npid=2391\n"); err == nil {
+		t.Fatalf("expected error for stopped universe")
+	}
+	if _, err := universe.ParseStatusPID("name=root\nstate=running\npid=0\n"); err == nil {
+		t.Fatalf("expected error for pid=0")
 	}
 }
