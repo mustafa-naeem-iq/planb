@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"sync/atomic"
 
-	"planb/internal/box"
 	"planb/internal/budget"
+	"planb/internal/universe"
 )
 
 const defaultCgroupPeriodUS = 100000
 
-var ErrLinuxRequired = errors.New("runtime: real namespace/cgroup isolation requires Linux (use --dry-run on macOS to explore the 9P box tree)")
+var ErrLinuxRequired = errors.New("runtime: real namespace/cgroup isolation requires Linux (use --dry-run on macOS to explore the 9P universe tree)")
 
 // CPUMaxString formats a CPUMilli value (1000 = 100% of one core) into cgroups v2 cpu.max format.
 func CPUMaxString(cpuMilli uint64) string {
@@ -68,6 +68,6 @@ type dryRunProc struct {
 func (p *dryRunProc) PID() int    { return p.pid }
 func (p *dryRunProc) Kill() error { return nil }
 
-func (d *DryRunSpawner) Spawn(_ box.Spec) (box.Process, error) {
+func (d *DryRunSpawner) Spawn(_ universe.Spec) (universe.Process, error) {
 	return &dryRunProc{pid: int(d.seq.Add(1))}, nil
 }

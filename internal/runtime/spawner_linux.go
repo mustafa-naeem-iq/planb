@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"planb/internal/box"
+	"planb/internal/universe"
 )
 
-// LinuxSpawner spawns Boxes inside isolated Linux namespaces with hierarchical cgroups v2 limits.
+// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits.
 type LinuxSpawner struct {
 	CgroupRoot string
 	Rootless   bool
@@ -48,9 +48,9 @@ func (p *linuxProcess) Kill() error {
 	return err
 }
 
-func (s *LinuxSpawner) Spawn(spec box.Spec) (box.Process, error) {
+func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	if len(spec.Command) == 0 {
-		return nil, fmt.Errorf("runtime: empty command for box %q", spec.Name)
+		return nil, fmt.Errorf("runtime: empty command for universe %q", spec.Name)
 	}
 
 	args := []string{"init-child", "--name", spec.Name}

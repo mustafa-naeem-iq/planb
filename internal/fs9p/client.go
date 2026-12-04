@@ -8,7 +8,7 @@ import (
 	"sync"
 )
 
-// Client is a synchronous 9P2000 client for talking to a PlanB Box tree.
+// Client is a synchronous 9P2000 client for talking to a PlanB Universe tree.
 type Client struct {
 	mu      sync.Mutex
 	conn    net.Conn

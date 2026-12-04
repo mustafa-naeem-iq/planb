@@ -1,4 +1,4 @@
-package box_test
+package universe_test
 
 import (
 	"errors"
@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"planb/internal/box"
 	"planb/internal/budget"
+	"planb/internal/universe"
 )
 
 type fakeProc struct {
@@ -38,7 +38,7 @@ func newFakeSpawner() *fakeSpawner {
 	}
 }
 
-func (s *fakeSpawner) Spawn(spec box.Spec) (box.Process, error) {
+func (s *fakeSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failOn != "" && spec.Name == s.failOn {
@@ -50,11 +50,11 @@ func (s *fakeSpawner) Spawn(spec box.Spec) (box.Process, error) {
 	return p, nil
 }
 
-func TestRecursiveBoxNestingAndBudgetReclamation(t *testing.T) {
+func TestRecursiveUniverseNestingAndBudgetReclamation(t *testing.T) {
 	spawner := newFakeSpawner()
 
-	// Root box: 2G RAM, 100% CPU
-	root, err := box.NewRoot("root", budget.Budget{
+	// Root universe: 2G RAM, 100% CPU
+	root, err := universe.NewRoot("root", budget.Budget{
 		MemoryBytes: 2 * budget.GiB,
 		CPUMilli:    1000,
 	}, spawner)
@@ -62,8 +62,8 @@ func TestRecursiveBoxNestingAndBudgetReclamation(t *testing.T) {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
-	// Level 1: rails box carved from root (1G RAM, 50% CPU)
-	rails, err := root.SpawnChild(box.Spec{
+	// Level 1: rails universe carved from root (1G RAM, 50% CPU)
+	rails, err := root.SpawnChild(universe.Spec{
 		Name:    "rails",
 		Command: []string{"/usr/bin/ruby", "server.rb"},
 		Budget:  budget.Budget{MemoryBytes: 1 * budget.GiB, CPUMilli: 500},
@@ -75,8 +75,8 @@ func TestRecursiveBoxNestingAndBudgetReclamation(t *testing.T) {
 		t.Fatalf("rails.Path() = %q, want root/rails", rails.Path())
 	}
 
-	// Level 2: python box carved from rails (256M RAM, 20% CPU)
-	py, err := rails.SpawnChild(box.Spec{
+	// Level 2: python universe carved from rails (256M RAM, 20% CPU)
+	py, err := rails.SpawnChild(universe.Spec{
 		Name:    "python",
 		Command: []string{"/usr/bin/python3", "worker.py"},
 		Budget:  budget.Budget{MemoryBytes: 256 * budget.MiB, CPUMilli: 200},
@@ -88,8 +88,8 @@ func TestRecursiveBoxNestingAndBudgetReclamation(t *testing.T) {
 		t.Fatalf("py.Path() = %q, want root/rails/python", py.Path())
 	}
 
-	// Level 3: grandchild box cannot exceed python's remaining budget
-	_, err = py.SpawnChild(box.Spec{
+	// Level 3: grandchild universe cannot exceed python's remaining budget
+	_, err = py.SpawnChild(universe.Spec{
 		Name:   "overflow",
 		Budget: budget.Budget{MemoryBytes: 512 * budget.MiB, CPUMilli: 100},
 	})
@@ -125,12 +125,12 @@ func TestSpawnFailureReleasesBudget(t *testing.T) {
 	spawner := newFakeSpawner()
 	spawner.failOn = "broken"
 
-	root, err := box.NewRoot("root", budget.Budget{MemoryBytes: 1 * budget.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", budget.Budget{MemoryBytes: 1 * budget.GiB, CPUMilli: 1000}, spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
 
-	_, err = root.SpawnChild(box.Spec{
+	_, err = root.SpawnChild(universe.Spec{
 		Name:    "broken",
 		Command: []string{"/bin/false"},
 		Budget:  budget.Budget{MemoryBytes: 512 * budget.MiB, CPUMilli: 500},
@@ -145,7 +145,7 @@ func TestSpawnFailureReleasesBudget(t *testing.T) {
 
 func TestExecCtlProtocol(t *testing.T) {
 	spawner := newFakeSpawner()
-	root, err := box.NewRoot("root", budget.Budget{MemoryBytes: 2 * budget.GiB, CPUMilli: 1000}, spawner)
+	root, err := universe.NewRoot("root", budget.Budget{MemoryBytes: 2 * budget.GiB, CPUMilli: 1000}, spawner)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
@@ -155,32 +155,32 @@ func TestExecCtlProtocol(t *testing.T) {
 		t.Fatalf("ExecCtl spawn failed: %v", err)
 	}
 
-	nanoBox, ok := root.Child("nano")
+	nanoUni, ok := root.Child("nano")
 	if !ok {
 		t.Fatalf("expected child 'nano' to exist")
 	}
-	if !strings.Contains(nanoBox.Status(), "name=nano") || !strings.Contains(nanoBox.Status(), "state=running") {
-		t.Fatalf("unexpected nano status:\n%s", nanoBox.Status())
+	if !strings.Contains(nanoUni.Status(), "name=nano") || !strings.Contains(nanoUni.Status(), "state=running") {
+		t.Fatalf("unexpected nano status:\n%s", nanoUni.Status())
 	}
 
 	// Recursive nano inside nano via ctl!
-	if _, err := nanoBox.ExecCtl("spawn nano2 mem=128M cpu=10% cmd=/usr/bin/nano inner.txt"); err != nil {
+	if _, err := nanoUni.ExecCtl("spawn nano2 mem=128M cpu=10% cmd=/usr/bin/nano inner.txt"); err != nil {
 		t.Fatalf("ExecCtl nested spawn failed: %v", err)
 	}
-	if _, ok := nanoBox.Child("nano2"); !ok {
+	if _, ok := nanoUni.Child("nano2"); !ok {
 		t.Fatalf("expected nested child 'nano2' inside 'nano'")
 	}
 
-	// Resize nano2 up within nano's headroom
-	if _, err := nanoBox.ExecCtl("limit mem=512M cpu=25%"); err != nil {
+	// Resize nano up within root's headroom
+	if _, err := nanoUni.ExecCtl("limit mem=512M cpu=25%"); err != nil {
 		t.Fatalf("ExecCtl limit failed: %v", err)
 	}
-	if nanoBox.Budget().MemoryBytes != 512*budget.MiB || nanoBox.Budget().CPUMilli != 250 {
-		t.Fatalf("unexpected resized budget: %+v", nanoBox.Budget())
+	if nanoUni.Budget().MemoryBytes != 512*budget.MiB || nanoUni.Budget().CPUMilli != 250 {
+		t.Fatalf("unexpected resized budget: %+v", nanoUni.Budget())
 	}
 
 	// Kill nano via ctl -> reclaims everything back to root
-	if _, err := nanoBox.ExecCtl("kill"); err != nil {
+	if _, err := nanoUni.ExecCtl("kill"); err != nil {
 		t.Fatalf("ExecCtl kill failed: %v", err)
 	}
 	if _, ok := root.Child("nano"); ok {

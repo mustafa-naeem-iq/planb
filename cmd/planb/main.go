@@ -9,10 +9,10 @@ import (
 	"strings"
 	"syscall"
 
-	"planb/internal/box"
 	"planb/internal/budget"
 	"planb/internal/fs9p"
 	"planb/internal/runtime"
+	"planb/internal/universe"
 )
 
 func main() {
@@ -45,7 +45,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `PlanB — Recursive Plan 9 / 9P2000 Box Runtime
+	fmt.Fprintln(os.Stderr, `PlanB — Recursive Plan 9 / 9P2000 Universe Runtime
 
 Usage:
   planb serve [--name root] [--mem 2G] [--cpu 100%] [--sock /tmp/planb.sock] [--dry-run] [--rootless]
@@ -56,7 +56,7 @@ Usage:
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	name := fs.String("name", "root", "root box name")
+	name := fs.String("name", "root", "root universe name")
 	memStr := fs.String("mem", "2G", "root memory budget (e.g. 512M, 2G)")
 	cpuStr := fs.String("cpu", "100%", "root CPU budget (e.g. 30%, 100%, 500m)")
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
@@ -76,7 +76,7 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	var spawner box.Spawner
+	var spawner universe.Spawner
 	if *dryRun {
 		spawner = runtime.NewDryRunSpawner()
 	} else {
@@ -86,7 +86,7 @@ func cmdServe(args []string) error {
 		}
 	}
 
-	root, err := box.NewRoot(*name, budget.Budget{MemoryBytes: mem, CPUMilli: cpu}, spawner)
+	root, err := universe.NewRoot(*name, budget.Budget{MemoryBytes: mem, CPUMilli: cpu}, spawner)
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func cmdServe(args []string) error {
 		_ = ln.Close()
 	}()
 
-	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root box %q (mem=%s cpu=%s) on %s\n",
+	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q (mem=%s cpu=%s) on %s\n",
 		*name, budget.FormatMemory(mem), budget.FormatCPU(cpu), *sock)
 
 	srv := fs9p.NewServer(root)
@@ -204,7 +204,7 @@ func cmdWrite(args []string) error {
 
 func cmdInitChild(args []string) error {
 	fs := flag.NewFlagSet("init-child", flag.ContinueOnError)
-	name := fs.String("name", "box", "child box hostname")
+	name := fs.String("name", "universe", "child universe hostname")
 	rootFS := fs.String("rootfs", "", "optional rootfs directory for pivot_root")
 	if err := fs.Parse(args); err != nil {
 		return err

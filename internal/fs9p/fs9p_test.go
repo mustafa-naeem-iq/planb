@@ -5,20 +5,20 @@ import (
 	"strings"
 	"testing"
 
-	"planb/internal/box"
 	"planb/internal/budget"
 	"planb/internal/fs9p"
+	"planb/internal/universe"
 )
 
-func TestNinePRecursiveBoxControlTree(t *testing.T) {
-	root, err := box.NewRoot("root", budget.Budget{
+func TestNinePRecursiveUniverseControlTree(t *testing.T) {
+	root, err := universe.NewRoot("root", budget.Budget{
 		MemoryBytes: 2 * budget.GiB,
 		CPUMilli:    1000,
 	}, nil)
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
-	if err := root.RegisterService("boxd", "unix:///tmp/planb.sock"); err != nil {
+	if err := root.RegisterService("9p", "unix:///tmp/planb.sock"); err != nil {
 		t.Fatalf("RegisterService failed: %v", err)
 	}
 
@@ -44,19 +44,19 @@ func TestNinePRecursiveBoxControlTree(t *testing.T) {
 	for _, e := range entries {
 		gotNames[e.Name] = true
 	}
-	for _, want := range []string{"ctl", "status", "limits", "children", "srv"} {
+	for _, want := range []string{"ctl", "status", "limits", "universes", "srv"} {
 		if !gotNames[want] {
 			t.Fatalf("missing root entry %q in %+v", want, entries)
 		}
 	}
 
-	// 2. Read /srv/boxd
-	srvData, err := client.ReadFile("/srv/boxd")
+	// 2. Read /srv/9p
+	srvData, err := client.ReadFile("/srv/9p")
 	if err != nil {
-		t.Fatalf("ReadFile(/srv/boxd) failed: %v", err)
+		t.Fatalf("ReadFile(/srv/9p) failed: %v", err)
 	}
 	if strings.TrimSpace(string(srvData)) != "unix:///tmp/planb.sock" {
-		t.Fatalf("unexpected /srv/boxd content: %q", string(srvData))
+		t.Fatalf("unexpected /srv/9p content: %q", string(srvData))
 	}
 
 	// 3. Spawn rails inside root over 9P2000 /ctl
@@ -64,13 +64,13 @@ func TestNinePRecursiveBoxControlTree(t *testing.T) {
 		t.Fatalf("WriteFile(/ctl) spawn rails failed: %v", err)
 	}
 
-	// 4. Spawn python INSIDE rails over 9P2000 /children/rails/ctl (recursive!)
-	if err := client.WriteFile("/children/rails/ctl", []byte("spawn python mem=256M cpu=20% cmd=/usr/bin/python3 app.py\n")); err != nil {
-		t.Fatalf("WriteFile(/children/rails/ctl) spawn python failed: %v", err)
+	// 4. Spawn python INSIDE rails over 9P2000 /universes/rails/ctl (recursive!)
+	if err := client.WriteFile("/universes/rails/ctl", []byte("spawn python mem=256M cpu=20% cmd=/usr/bin/python3 app.py\n")); err != nil {
+		t.Fatalf("WriteFile(/universes/rails/ctl) spawn python failed: %v", err)
 	}
 
 	// 5. Inspect deeply nested python status over 9P2000
-	pyStatus, err := client.ReadFile("/children/rails/children/python/status")
+	pyStatus, err := client.ReadFile("/universes/rails/universes/python/status")
 	if err != nil {
 		t.Fatalf("ReadFile(python/status) failed: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestNinePRecursiveBoxControlTree(t *testing.T) {
 	}
 
 	// 6. Inspect rails available limits
-	avail, err := client.ReadFile("/children/rails/limits/available")
+	avail, err := client.ReadFile("/universes/rails/limits/available")
 	if err != nil {
 		t.Fatalf("ReadFile(rails/limits/available) failed: %v", err)
 	}
@@ -87,11 +87,11 @@ func TestNinePRecursiveBoxControlTree(t *testing.T) {
 		t.Fatalf("unexpected rails available:\n%s", string(avail))
 	}
 
-	// 7. Resize rails memory via direct file write to /children/rails/limits/memory
-	if err := client.WriteFile("/children/rails/limits/memory", []byte("1536M\n")); err != nil {
+	// 7. Resize rails memory via direct file write to /universes/rails/limits/memory
+	if err := client.WriteFile("/universes/rails/limits/memory", []byte("1536M\n")); err != nil {
 		t.Fatalf("WriteFile(rails/limits/memory) failed: %v", err)
 	}
-	memData, err := client.ReadFile("/children/rails/limits/memory")
+	memData, err := client.ReadFile("/universes/rails/limits/memory")
 	if err != nil {
 		t.Fatalf("ReadFile(rails/limits/memory) failed: %v", err)
 	}
@@ -100,19 +100,19 @@ func TestNinePRecursiveBoxControlTree(t *testing.T) {
 	}
 
 	// 8. Attempting to over-allocate beyond root's 2G must return a 9P Rerror
-	if err := client.WriteFile("/children/rails/limits/memory", []byte("4G\n")); err == nil {
+	if err := client.WriteFile("/universes/rails/limits/memory", []byte("4G\n")); err == nil {
 		t.Fatalf("expected 9P error when exceeding root memory budget")
 	}
 
-	// 9. Kill rails over 9P2000 -> cascades to python & cleans /children
-	if err := client.WriteFile("/children/rails/ctl", []byte("kill\n")); err != nil {
+	// 9. Kill rails over 9P2000 -> cascades to python & cleans /universes
+	if err := client.WriteFile("/universes/rails/ctl", []byte("kill\n")); err != nil {
 		t.Fatalf("WriteFile(rails/ctl kill) failed: %v", err)
 	}
-	children, err := client.List("/children")
+	children, err := client.List("/universes")
 	if err != nil {
-		t.Fatalf("List(/children) failed: %v", err)
+		t.Fatalf("List(/universes) failed: %v", err)
 	}
 	if len(children) != 0 {
-		t.Fatalf("expected 0 children after kill, got %d", len(children))
+		t.Fatalf("expected 0 universes after kill, got %d", len(children))
 	}
 }

@@ -1,4 +1,4 @@
-package box
+package universe
 
 import (
 	"errors"
@@ -11,10 +11,10 @@ import (
 )
 
 var (
-	ErrInvalidName    = errors.New("box: invalid box name")
-	ErrAlreadyExists  = errors.New("box: child box already exists")
-	ErrNotRunning     = errors.New("box: box is not running")
-	ErrInvalidCommand = errors.New("box: invalid ctl command")
+	ErrInvalidName    = errors.New("universe: invalid universe name")
+	ErrAlreadyExists  = errors.New("universe: child universe already exists")
+	ErrNotRunning     = errors.New("universe: universe is not running")
+	ErrInvalidCommand = errors.New("universe: invalid ctl command")
 )
 
 type State string
@@ -24,7 +24,7 @@ const (
 	StateStopped State = "stopped"
 )
 
-// Spec defines the parameters for spawning a child Box.
+// Spec defines the parameters for spawning a child Universe.
 type Spec struct {
 	Name       string
 	Command    []string
@@ -33,7 +33,7 @@ type Spec struct {
 	CgroupPath string
 }
 
-// Process represents an OS-level process owned by a Box.
+// Process represents an OS-level process owned by a Universe.
 type Process interface {
 	PID() int
 	Kill() error
@@ -44,16 +44,16 @@ type Spawner interface {
 	Spawn(spec Spec) (Process, error)
 }
 
-// Box is a recursive, resource-budgeted node in the PlanB universe tree.
-type Box struct {
+// Universe is a recursive, resource-budgeted App/OS hybrid node in the PlanB tree.
+type Universe struct {
 	mu       sync.RWMutex
 	name     string
 	state    State
 	command  []string
 	rootFS   string
-	parent   *Box
+	parent   *Universe
 	pool     *budget.Pool
-	children map[string]*Box
+	children map[string]*Universe
 	services map[string]string
 	proc     Process
 	spawner  Spawner
@@ -66,8 +66,8 @@ func validateName(name string) error {
 	return nil
 }
 
-// NewRoot creates the top-level Box owning the entire resource budget.
-func NewRoot(name string, total budget.Budget, spawner Spawner) (*Box, error) {
+// NewRoot creates the top-level Universe owning the entire resource budget.
+func NewRoot(name string, total budget.Budget, spawner Spawner) (*Universe, error) {
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
@@ -75,39 +75,39 @@ func NewRoot(name string, total budget.Budget, spawner Spawner) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Box{
+	return &Universe{
 		name:     name,
 		state:    StateRunning,
 		pool:     pool,
-		children: make(map[string]*Box),
+		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		spawner:  spawner,
 	}, nil
 }
 
-// Name returns the immutable name of this Box.
-func (b *Box) Name() string {
-	return b.name
+// Name returns the immutable name of this Universe.
+func (u *Universe) Name() string {
+	return u.name
 }
 
-func (b *Box) State() State {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.state
+func (u *Universe) State() State {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.state
 }
 
-func (b *Box) PID() int {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.proc == nil {
+func (u *Universe) PID() int {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	if u.proc == nil {
 		return 0
 	}
-	return b.proc.PID()
+	return u.proc.PID()
 }
 
-func (b *Box) Path() string {
+func (u *Universe) Path() string {
 	var parts []string
-	for cur := b; cur != nil; cur = cur.parent {
+	for cur := u; cur != nil; cur = cur.parent {
 		parts = append(parts, cur.Name())
 	}
 	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
@@ -116,53 +116,53 @@ func (b *Box) Path() string {
 	return strings.Join(parts, "/")
 }
 
-func (b *Box) Budget() budget.Budget    { return b.pool.Total() }
-func (b *Box) Allocated() budget.Budget { return b.pool.Allocated() }
-func (b *Box) Available() budget.Budget { return b.pool.Available() }
+func (u *Universe) Budget() budget.Budget    { return u.pool.Total() }
+func (u *Universe) Allocated() budget.Budget { return u.pool.Allocated() }
+func (u *Universe) Available() budget.Budget { return u.pool.Available() }
 
-func (b *Box) Child(name string) (*Box, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	c, ok := b.children[name]
+func (u *Universe) Child(name string) (*Universe, bool) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	c, ok := u.children[name]
 	return c, ok
 }
 
-func (b *Box) Children() []*Box {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	out := make([]*Box, 0, len(b.children))
-	for _, c := range b.children {
+func (u *Universe) Children() []*Universe {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	out := make([]*Universe, 0, len(u.children))
+	for _, c := range u.children {
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name() < out[j].Name() })
 	return out
 }
 
-func (b *Box) RegisterService(name, endpoint string) error {
+func (u *Universe) RegisterService(name, endpoint string) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.state != StateRunning {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.state != StateRunning {
 		return ErrNotRunning
 	}
-	b.services[name] = endpoint
+	u.services[name] = endpoint
 	return nil
 }
 
-func (b *Box) Services() map[string]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	cp := make(map[string]string, len(b.services))
-	for k, v := range b.services {
+func (u *Universe) Services() map[string]string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	cp := make(map[string]string, len(u.services))
+	for k, v := range u.services {
 		cp[k] = v
 	}
 	return cp
 }
 
-// SpawnChild carves spec.Budget from this Box's remaining budget and creates a nested child Box.
-func (b *Box) SpawnChild(spec Spec) (*Box, error) {
+// SpawnChild carves spec.Budget from this Universe's remaining budget and creates a nested child Universe.
+func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	if err := validateName(spec.Name); err != nil {
 		return nil, err
 	}
@@ -170,87 +170,86 @@ func (b *Box) SpawnChild(spec Spec) (*Box, error) {
 		return nil, err
 	}
 
-	b.mu.Lock()
-	if b.state != StateRunning {
-		b.mu.Unlock()
+	u.mu.Lock()
+	if u.state != StateRunning {
+		u.mu.Unlock()
 		return nil, ErrNotRunning
 	}
-	if _, exists := b.children[spec.Name]; exists {
-		b.mu.Unlock()
+	if _, exists := u.children[spec.Name]; exists {
+		u.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
-	if err := b.pool.Allocate(spec.Budget); err != nil {
-		b.mu.Unlock()
+	if err := u.pool.Allocate(spec.Budget); err != nil {
+		u.mu.Unlock()
 		return nil, err
 	}
 
 	childPool, err := budget.NewPool(spec.Budget)
 	if err != nil {
-		b.pool.Release(spec.Budget)
-		b.mu.Unlock()
+		u.pool.Release(spec.Budget)
+		u.mu.Unlock()
 		return nil, err
 	}
 
-	spawner := b.spawner
-	b.mu.Unlock()
+	spawner := u.spawner
+	u.mu.Unlock()
 
-	spec.CgroupPath = b.Path() + "/" + spec.Name
+	spec.CgroupPath = u.Path() + "/" + spec.Name
 
 	var proc Process
 	if spawner != nil && len(spec.Command) > 0 {
 		proc, err = spawner.Spawn(spec)
 		if err != nil {
-			b.pool.Release(spec.Budget)
+			u.pool.Release(spec.Budget)
 			return nil, err
 		}
 	}
 
 	cmdCopy := append([]string(nil), spec.Command...)
-	child := &Box{
+	child := &Universe{
 		name:     spec.Name,
 		state:    StateRunning,
 		command:  cmdCopy,
 		rootFS:   spec.RootFS,
-		parent:   b,
+		parent:   u,
 		pool:     childPool,
-		children: make(map[string]*Box),
+		children: make(map[string]*Universe),
 		services: make(map[string]string),
 		proc:     proc,
 		spawner:  spawner,
 	}
 
-	b.mu.Lock()
-	if b.state != StateRunning {
-		b.mu.Unlock()
+	u.mu.Lock()
+	if u.state != StateRunning {
+		u.mu.Unlock()
 		if proc != nil {
 			_ = proc.Kill()
 		}
-		b.pool.Release(spec.Budget)
+		u.pool.Release(spec.Budget)
 		return nil, ErrNotRunning
 	}
-	if _, exists := b.children[spec.Name]; exists {
-		b.mu.Unlock()
+	if _, exists := u.children[spec.Name]; exists {
+		u.mu.Unlock()
 		if proc != nil {
 			_ = proc.Kill()
 		}
-		b.pool.Release(spec.Budget)
+		u.pool.Release(spec.Budget)
 		return nil, fmt.Errorf("%w: %s", ErrAlreadyExists, spec.Name)
 	}
-	b.children[spec.Name] = child
-	b.mu.Unlock()
+	u.children[spec.Name] = child
+	u.mu.Unlock()
 
 	return child, nil
 }
 
-// UpdateBudget adjusts this Box's budget while preserving parent and child conservation invariants.
-func (b *Box) UpdateBudget(newBudget budget.Budget) error {
+// UpdateBudget adjusts this Universe's budget while preserving parent and child conservation invariants.
+func (u *Universe) UpdateBudget(newBudget budget.Budget) error {
 	if err := newBudget.Validate(); err != nil {
 		return err
 	}
 
-	cur := b.pool.Total()
-	if b.parent != nil {
-		// Reserve any additional resources from parent first.
+	cur := u.pool.Total()
+	if u.parent != nil {
 		var add budget.Budget
 		if newBudget.MemoryBytes > cur.MemoryBytes {
 			add.MemoryBytes = newBudget.MemoryBytes - cur.MemoryBytes
@@ -259,20 +258,19 @@ func (b *Box) UpdateBudget(newBudget budget.Budget) error {
 			add.CPUMilli = newBudget.CPUMilli - cur.CPUMilli
 		}
 		if add.MemoryBytes > 0 || add.CPUMilli > 0 {
-			if err := b.parent.pool.AllocateDelta(add.MemoryBytes, add.CPUMilli); err != nil {
+			if err := u.parent.pool.AllocateDelta(add.MemoryBytes, add.CPUMilli); err != nil {
 				return err
 			}
-			if err := b.pool.Resize(newBudget); err != nil {
-				b.parent.pool.Release(add)
+			if err := u.pool.Resize(newBudget); err != nil {
+				u.parent.pool.Release(add)
 				return err
 			}
 		} else {
-			if err := b.pool.Resize(newBudget); err != nil {
+			if err := u.pool.Resize(newBudget); err != nil {
 				return err
 			}
 		}
 
-		// Release any shrunk resources back to parent.
 		var rel budget.Budget
 		if cur.MemoryBytes > newBudget.MemoryBytes {
 			rel.MemoryBytes = cur.MemoryBytes - newBudget.MemoryBytes
@@ -281,31 +279,31 @@ func (b *Box) UpdateBudget(newBudget budget.Budget) error {
 			rel.CPUMilli = cur.CPUMilli - newBudget.CPUMilli
 		}
 		if rel.MemoryBytes > 0 || rel.CPUMilli > 0 {
-			b.parent.pool.Release(rel)
+			u.parent.pool.Release(rel)
 		}
 		return nil
 	}
 
-	return b.pool.Resize(newBudget)
+	return u.pool.Resize(newBudget)
 }
 
-// Kill terminates this Box and cascades teardown to all descendants, reclaiming resources to its parent.
-func (b *Box) Kill() error {
-	b.mu.Lock()
-	if b.state == StateStopped {
-		b.mu.Unlock()
+// Kill terminates this Universe and cascades teardown to all descendants, reclaiming resources to its parent.
+func (u *Universe) Kill() error {
+	u.mu.Lock()
+	if u.state == StateStopped {
+		u.mu.Unlock()
 		return nil
 	}
-	b.state = StateStopped
-	children := make([]*Box, 0, len(b.children))
-	for _, c := range b.children {
+	u.state = StateStopped
+	children := make([]*Universe, 0, len(u.children))
+	for _, c := range u.children {
 		children = append(children, c)
 	}
-	proc := b.proc
-	parent := b.parent
-	name := b.name
-	ownTotal := b.pool.Total()
-	b.mu.Unlock()
+	proc := u.proc
+	parent := u.parent
+	name := u.name
+	ownTotal := u.pool.Total()
+	u.mu.Unlock()
 
 	var firstErr error
 	for _, c := range children {
@@ -327,32 +325,32 @@ func (b *Box) Kill() error {
 	return firstErr
 }
 
-// Status renders a Plan 9-style key=value snapshot of this Box.
-func (b *Box) Status() string {
-	b.mu.RLock()
-	name := b.name
-	state := b.state
-	cmd := strings.Join(b.command, " ")
-	rootFS := b.rootFS
-	childCount := len(b.children)
+// Status renders a Plan 9-style key=value snapshot of this Universe.
+func (u *Universe) Status() string {
+	u.mu.RLock()
+	name := u.name
+	state := u.state
+	cmd := strings.Join(u.command, " ")
+	rootFS := u.rootFS
+	childCount := len(u.children)
 	pid := 0
-	if b.proc != nil {
-		pid = b.proc.PID()
+	if u.proc != nil {
+		pid = u.proc.PID()
 	}
-	b.mu.RUnlock()
+	u.mu.RUnlock()
 
-	tot := b.pool.Total()
-	avail := b.pool.Available()
+	tot := u.pool.Total()
+	avail := u.pool.Available()
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "name=%s\n", name)
-	fmt.Fprintf(&sb, "path=%s\n", b.Path())
+	fmt.Fprintf(&sb, "path=%s\n", u.Path())
 	fmt.Fprintf(&sb, "state=%s\n", state)
 	fmt.Fprintf(&sb, "pid=%d\n", pid)
 	fmt.Fprintf(&sb, "mem=%s\n", budget.FormatMemory(tot.MemoryBytes))
 	fmt.Fprintf(&sb, "cpu=%s\n", budget.FormatCPU(tot.CPUMilli))
 	fmt.Fprintf(&sb, "avail_mem=%s\n", budget.FormatMemory(avail.MemoryBytes))
 	fmt.Fprintf(&sb, "avail_cpu=%s\n", budget.FormatCPU(avail.CPUMilli))
-	fmt.Fprintf(&sb, "children=%d\n", childCount)
+	fmt.Fprintf(&sb, "universes=%d\n", childCount)
 	if rootFS != "" {
 		fmt.Fprintf(&sb, "rootfs=%s\n", rootFS)
 	}
@@ -366,7 +364,7 @@ func (b *Box) Status() string {
 //   - spawn <name> mem=<size> cpu=<quota> [rootfs=<path>] [cmd=<exec args...>]
 //   - limit [mem=<size>] [cpu=<quota>]
 //   - kill
-func (b *Box) ExecCtl(line string) (string, error) {
+func (u *Universe) ExecCtl(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: empty command", ErrInvalidCommand)
@@ -376,7 +374,7 @@ func (b *Box) ExecCtl(line string) (string, error) {
 
 	switch verb {
 	case "kill":
-		if err := b.Kill(); err != nil {
+		if err := u.Kill(); err != nil {
 			return "", err
 		}
 		return "ok\n", nil
@@ -409,19 +407,19 @@ func (b *Box) ExecCtl(line string) (string, error) {
 					spec.Command = append(spec.Command, first)
 				}
 				spec.Command = append(spec.Command, fields[i+1:]...)
-				i = len(fields) // consume remainder as command args
+				i = len(fields)
 			default:
 				return "", fmt.Errorf("%w: unknown spawn argument %q", ErrInvalidCommand, tok)
 			}
 		}
-		child, err := b.SpawnChild(spec)
+		child, err := u.SpawnChild(spec)
 		if err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("spawned %s\n", child.Path()), nil
 
 	case "limit":
-		cur := b.Budget()
+		cur := u.Budget()
 		updated := cur
 		changed := false
 		for _, tok := range fields[1:] {
@@ -447,7 +445,7 @@ func (b *Box) ExecCtl(line string) (string, error) {
 		if !changed {
 			return "", fmt.Errorf("%w: usage: limit [mem=<size>] [cpu=<quota>]", ErrInvalidCommand)
 		}
-		if err := b.UpdateBudget(updated); err != nil {
+		if err := u.UpdateBudget(updated); err != nil {
 			return "", err
 		}
 		return "ok\n", nil

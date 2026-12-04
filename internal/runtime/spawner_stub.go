@@ -2,9 +2,9 @@
 
 package runtime
 
-import "planb/internal/box"
+import "planb/internal/universe"
 
-func NewLinuxSpawner(_ string, _ bool) (box.Spawner, error) {
+func NewLinuxSpawner(_ string, _ bool) (universe.Spawner, error) {
 	return nil, ErrLinuxRequired
 }
 

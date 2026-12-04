@@ -11,9 +11,9 @@ import (
 
 var (
 	ErrInvalidBudget      = errors.New("budget: invalid resource specification")
-	ErrInsufficientMemory = errors.New("budget: insufficient memory available in parent box")
-	ErrInsufficientCPU    = errors.New("budget: insufficient CPU available in parent box")
-	ErrBelowAllocated     = errors.New("budget: new limit is below currently allocated child budgets")
+	ErrInsufficientMemory = errors.New("budget: insufficient memory available in parent universe")
+	ErrInsufficientCPU    = errors.New("budget: insufficient CPU available in parent universe")
+	ErrBelowAllocated     = errors.New("budget: new limit is below currently allocated child universes")
 )
 
 const (
@@ -23,7 +23,7 @@ const (
 	TiB uint64 = 1024 * GiB
 )
 
-// Budget represents a concrete slice of physical resources owned by a Box.
+// Budget represents a concrete slice of physical resources owned by a Universe.
 // CPUMilli uses 1000 = 100% of one CPU core (e.g., 30% = 300).
 type Budget struct {
 	MemoryBytes uint64
@@ -135,7 +135,7 @@ func FormatCPU(milli uint64) string {
 	return fmt.Sprintf("%dm", milli)
 }
 
-// Pool enforces strict hierarchical resource conservation for a Box:
+// Pool enforces strict hierarchical resource conservation for a Universe:
 // sum(children) <= total at all times.
 type Pool struct {
 	mu        sync.RWMutex
