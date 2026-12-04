@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"planb/internal/universe"
@@ -16,6 +17,7 @@ type nodeKind int
 
 const (
 	kindUniverseDir nodeKind = iota
+	kindConsFile
 	kindCtlFile
 	kindStatusFile
 	kindUsageFile
@@ -33,7 +35,7 @@ type vnode struct {
 }
 
 func (n *vnode) isWritable() bool {
-	return n.kind == kindCtlFile
+	return n.kind == kindCtlFile || n.kind == kindConsFile
 }
 
 func (n *vnode) isDir() bool {
@@ -71,6 +73,14 @@ func (n *vnode) readBytes() []byte {
 }
 
 func (n *vnode) writeBytes(data []byte) error {
+	if n.kind == kindConsFile {
+		c := n.universe.Console()
+		if c == nil {
+			return errors.New("no console attached")
+		}
+		_, err := c.Write(data)
+		return err
+	}
 	text := strings.TrimSpace(string(data))
 	switch n.kind {
 	case kindCtlFile:
@@ -88,10 +98,12 @@ func (n *vnode) stat() Stat {
 	if n.isDir() {
 		mode = DMDIR | 0555
 	} else {
-		if n.kind == kindCtlFile {
+		if n.kind == kindCtlFile || n.kind == kindConsFile {
 			mode = 0666
 		}
-		length = uint64(len(n.readBytes()))
+		if n.kind != kindConsFile {
+			length = uint64(len(n.readBytes()))
+		}
 	}
 	name := n.name
 	if name == "" {
@@ -114,6 +126,7 @@ func (n *vnode) children() []*vnode {
 	switch n.kind {
 	case kindUniverseDir:
 		return []*vnode{
+			{kind: kindConsFile, universe: n.universe, name: "cons", parent: n},
 			{kind: kindCtlFile, universe: n.universe, name: "ctl", parent: n},
 			{kind: kindSrvDir, universe: n.universe, name: "srv", parent: n},
 			{kind: kindStatusFile, universe: n.universe, name: "status", parent: n},
@@ -187,13 +200,20 @@ func (s *Server) ServeConn(conn net.Conn) {
 	defer conn.Close()
 
 	msize := uint32(DefaultMsize)
+	var fidMu sync.RWMutex
 	fids := make(map[uint32]*vnode)
 	dirSnapshots := make(map[uint32][]byte)
+	var writeMu sync.Mutex
 
+	sendFrame := func(msgType uint8, tag uint16, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeFrame(conn, msgType, tag, payload)
+	}
 	sendError := func(tag uint16, err error) error {
 		var e enc
 		e.str(err.Error())
-		return writeFrame(conn, Rerror, tag, e.buf)
+		return sendFrame(Rerror, tag, e.buf)
 	}
 
 	for {
@@ -222,12 +242,14 @@ func (s *Server) ServeConn(conn net.Conn) {
 				respVer = ProtocolVersion
 			}
 			// Tversion resets all active fids per 9P2000 spec.
+			fidMu.Lock()
 			fids = make(map[uint32]*vnode)
 			dirSnapshots = make(map[uint32][]byte)
+			fidMu.Unlock()
 			var e enc
 			e.u32(msize)
 			e.str(respVer)
-			if err := writeFrame(conn, Rversion, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rversion, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -241,10 +263,12 @@ func (s *Server) ServeConn(conn net.Conn) {
 				continue
 			}
 			rootNode := &vnode{kind: kindUniverseDir, universe: s.root, name: "/"}
+			fidMu.Lock()
 			fids[fid] = rootNode
+			fidMu.Unlock()
 			var e enc
 			e.qid(rootNode.qid())
-			if err := writeFrame(conn, Rattach, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rattach, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -260,16 +284,20 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, d.err)
 				continue
 			}
+			fidMu.RLock()
 			cur, ok := fids[fid]
+			fidMu.RUnlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
 			}
 			if nwname == 0 {
+				fidMu.Lock()
 				fids[newfid] = cur
+				fidMu.Unlock()
 				var e enc
 				e.u16(0)
-				if err := writeFrame(conn, Rwalk, fr.tag, e.buf); err != nil {
+				if err := sendFrame(Rwalk, fr.tag, e.buf); err != nil {
 					return
 				}
 				continue
@@ -290,14 +318,16 @@ func (s *Server) ServeConn(conn net.Conn) {
 				continue
 			}
 			if len(qids) == nwname {
+				fidMu.Lock()
 				fids[newfid] = node
+				fidMu.Unlock()
 			}
 			var e enc
 			e.u16(uint16(len(qids)))
 			for _, q := range qids {
 				e.qid(q)
 			}
-			if err := writeFrame(conn, Rwalk, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rwalk, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -308,7 +338,12 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, d.err)
 				continue
 			}
+			fidMu.Lock()
 			node, ok := fids[fid]
+			if ok {
+				delete(dirSnapshots, fid)
+			}
+			fidMu.Unlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
@@ -318,11 +353,10 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, errors.New("permission denied: read-only file"))
 				continue
 			}
-			delete(dirSnapshots, fid)
 			var e enc
 			e.qid(node.qid())
 			e.u32(msize - 24)
-			if err := writeFrame(conn, Ropen, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Ropen, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -334,13 +368,48 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, d.err)
 				continue
 			}
+			fidMu.RLock()
 			node, ok := fids[fid]
+			fidMu.RUnlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
 			}
+			if node.kind == kindConsFile {
+				tag := fr.tag
+				readCount := count
+				if readCount > msize-24 {
+					readCount = msize - 24
+				}
+				go func() {
+					c := node.universe.Console()
+					if c == nil {
+						_ = sendError(tag, errors.New("no console attached"))
+						return
+					}
+					buf := make([]byte, readCount)
+					nread, rerr := c.Read(buf)
+					if nread == 0 && errors.Is(rerr, io.EOF) {
+						var e enc
+						e.u32(0)
+						_ = sendFrame(Rread, tag, e.buf)
+						return
+					}
+					if rerr != nil && nread == 0 {
+						_ = sendError(tag, rerr)
+						return
+					}
+					var e enc
+					e.u32(uint32(nread))
+					e.buf = append(e.buf, buf[:nread]...)
+					_ = sendFrame(Rread, tag, e.buf)
+				}()
+				continue
+			}
+
 			var slice []byte
 			if node.isDir() {
+				fidMu.Lock()
 				if offset == 0 {
 					var buf []byte
 					for _, child := range node.children() {
@@ -349,6 +418,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 					dirSnapshots[fid] = buf
 				}
 				data := dirSnapshots[fid]
+				fidMu.Unlock()
 				if offset < uint64(len(data)) {
 					pos := int(offset)
 					limit := pos + int(count)
@@ -378,7 +448,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 			var e enc
 			e.u32(uint32(len(slice)))
 			e.buf = append(e.buf, slice...)
-			if err := writeFrame(conn, Rread, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rread, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -391,7 +461,9 @@ func (s *Server) ServeConn(conn net.Conn) {
 				continue
 			}
 			payload := d.b[:count]
+			fidMu.RLock()
 			node, ok := fids[fid]
+			fidMu.RUnlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
@@ -402,7 +474,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 			}
 			var e enc
 			e.u32(count)
-			if err := writeFrame(conn, Rwrite, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rwrite, fr.tag, e.buf); err != nil {
 				return
 			}
 
@@ -412,7 +484,9 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, d.err)
 				continue
 			}
+			fidMu.RLock()
 			node, ok := fids[fid]
+			fidMu.RUnlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
@@ -421,20 +495,22 @@ func (s *Server) ServeConn(conn net.Conn) {
 			var e enc
 			e.u16(uint16(len(stBytes)))
 			e.buf = append(e.buf, stBytes...)
-			if err := writeFrame(conn, Rstat, fr.tag, e.buf); err != nil {
+			if err := sendFrame(Rstat, fr.tag, e.buf); err != nil {
 				return
 			}
 
 		case Tclunk:
 			fid := d.u32()
+			fidMu.Lock()
 			delete(fids, fid)
 			delete(dirSnapshots, fid)
-			if err := writeFrame(conn, Rclunk, fr.tag, nil); err != nil {
+			fidMu.Unlock()
+			if err := sendFrame(Rclunk, fr.tag, nil); err != nil {
 				return
 			}
 
 		case Tflush:
-			if err := writeFrame(conn, Rflush, fr.tag, nil); err != nil {
+			if err := sendFrame(Rflush, fr.tag, nil); err != nil {
 				return
 			}
 
@@ -445,7 +521,9 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, d.err)
 				continue
 			}
+			fidMu.RLock()
 			node, ok := fids[fid]
+			fidMu.RUnlock()
 			if !ok {
 				_ = sendError(fr.tag, fmt.Errorf("unknown fid %d", fid))
 				continue
@@ -454,7 +532,7 @@ func (s *Server) ServeConn(conn net.Conn) {
 				_ = sendError(fr.tag, errors.New("permission denied: read-only file"))
 				continue
 			}
-			if err := writeFrame(conn, Rwstat, fr.tag, nil); err != nil {
+			if err := sendFrame(Rwstat, fr.tag, nil); err != nil {
 				return
 			}
 

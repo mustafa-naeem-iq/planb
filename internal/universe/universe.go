@@ -51,6 +51,11 @@ type Process interface {
 	Kill() error
 }
 
+// ConsoleProvider is optionally implemented by a Process that exposes a live TTY/console stream.
+type ConsoleProvider interface {
+	Console() Console
+}
+
 // Spawner isolates platform-specific process/namespace creation (Linux vs dry-run/stub).
 type Spawner interface {
 	Spawn(spec Spec) (Process, error)
@@ -61,6 +66,7 @@ type Universe struct {
 	mu       sync.RWMutex
 	name     string
 	state    State
+	killed   bool
 	command  []string
 	rootFS   string
 	pkg      string
@@ -125,10 +131,55 @@ func (u *Universe) Name() string {
 	return u.name
 }
 
+// Parent returns the immutable parent Universe, or nil for the root Universe.
+func (u *Universe) Parent() *Universe {
+	return u.parent
+}
+
+// Console returns the live console stream for this Universe, or nil if none is attached.
+func (u *Universe) Console() Console {
+	u.mu.RLock()
+	proc := u.proc
+	u.mu.RUnlock()
+	if cp, ok := proc.(ConsoleProvider); ok {
+		return cp.Console()
+	}
+	return nil
+}
+
+type doneChecker interface {
+	Done() bool
+}
+
+func processDone(proc Process) bool {
+	cp, ok := proc.(ConsoleProvider)
+	if !ok {
+		return false
+	}
+	dc, ok := cp.Console().(doneChecker)
+	if !ok {
+		return false
+	}
+	return dc.Done()
+}
+
 func (u *Universe) State() State {
 	u.mu.RLock()
-	defer u.mu.RUnlock()
-	return u.state
+	state := u.state
+	proc := u.proc
+	u.mu.RUnlock()
+	if state == StateRunning && processDone(proc) {
+		return StateStopped
+	}
+	return state
+}
+
+// MarkStopped transitions this Universe to StateStopped immediately on process exit
+// without tearing down children, console buffers, or overlayfs yet.
+func (u *Universe) MarkStopped() {
+	u.mu.Lock()
+	u.state = StateStopped
+	u.mu.Unlock()
 }
 
 func (u *Universe) PID() int {
@@ -294,10 +345,11 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 // Kill terminates this Universe and cascades teardown to all descendants.
 func (u *Universe) Kill() error {
 	u.mu.Lock()
-	if u.state == StateStopped {
+	if u.killed {
 		u.mu.Unlock()
 		return nil
 	}
+	u.killed = true
 	u.state = StateStopped
 	children := make([]*Universe, 0, len(u.children))
 	for _, c := range u.children {
@@ -336,11 +388,15 @@ func (u *Universe) Status() string {
 	rootFS := u.rootFS
 	pkg := u.pkg
 	childCount := len(u.children)
+	proc := u.proc
 	pid := 0
-	if u.proc != nil {
-		pid = u.proc.PID()
+	if proc != nil {
+		pid = proc.PID()
 	}
 	u.mu.RUnlock()
+	if state == StateRunning && processDone(proc) {
+		state = StateStopped
+	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "name=%s\n", name)

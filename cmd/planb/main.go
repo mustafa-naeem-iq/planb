@@ -4,10 +4,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"syscall"
@@ -39,6 +42,8 @@ func main() {
 		err = cmdCat(os.Args[2:])
 	case "write":
 		err = cmdWrite(os.Args[2:])
+	case "open":
+		err = cmdOpen(os.Args[2:])
 	case "enter":
 		err = cmdEnter(os.Args[2:])
 	case "init-child":
@@ -64,6 +69,7 @@ Usage:
   planb ls    [--sock /tmp/planb.sock] <path>
   planb cat   [--sock /tmp/planb.sock] <path>
   planb write [--sock /tmp/planb.sock] <path> <text...>
+  planb open  [--sock /tmp/planb.sock] [--pkg <name>] <universe-or-bin> [-- cmd...]
   planb enter [--sock /tmp/planb.sock] <universe-path> [cmd...]`)
 }
 
@@ -191,6 +197,29 @@ func dialClient(sock string) (*fs9p.Client, error) {
 	return fs9p.NewClient(conn)
 }
 
+func inUniverse() bool {
+	_, err := os.Stat("/universe/ctl")
+	return err == nil
+}
+
+func flagProvided(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func universeLocalPath(p string) string {
+	clean := strings.TrimLeft(p, "/")
+	if clean == "" {
+		return "/universe"
+	}
+	return filepath.Join("/universe", filepath.FromSlash(clean))
+}
+
 func cmdLS(args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
@@ -201,6 +230,25 @@ func cmdLS(args []string) error {
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
 	}
+	if !flagProvided(fs, "sock") && inUniverse() {
+		entries, err := os.ReadDir(universeLocalPath(target))
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			kind := "-"
+			if e.IsDir() {
+				kind = "d"
+			}
+			var size int64
+			if info, ierr := e.Info(); ierr == nil {
+				size = info.Size()
+			}
+			fmt.Printf("%s %8d %s\n", kind, size, e.Name())
+		}
+		return nil
+	}
+
 	cli, err := dialClient(*sock)
 	if err != nil {
 		return err
@@ -230,6 +278,15 @@ func cmdCat(args []string) error {
 	if fs.NArg() < 1 {
 		return fmt.Errorf("usage: planb cat [--sock path] <path>")
 	}
+	if !flagProvided(fs, "sock") && inUniverse() {
+		data, err := os.ReadFile(universeLocalPath(fs.Arg(0)))
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(data)
+		return err
+	}
+
 	cli, err := dialClient(*sock)
 	if err != nil {
 		return err
@@ -253,15 +310,215 @@ func cmdWrite(args []string) error {
 	if fs.NArg() < 2 {
 		return fmt.Errorf("usage: planb write [--sock path] <path> <text...>")
 	}
+	payload := strings.Join(fs.Args()[1:], " ") + "\n"
+	if !flagProvided(fs, "sock") && inUniverse() {
+		return os.WriteFile(universeLocalPath(fs.Arg(0)), []byte(payload), 0666)
+	}
+
 	cli, err := dialClient(*sock)
 	if err != nil {
 		return err
 	}
 	defer cli.Close()
 
-	path := fs.Arg(0)
-	payload := strings.Join(fs.Args()[1:], " ") + "\n"
-	return cli.WriteFile(path, []byte(payload))
+	return cli.WriteFile(fs.Arg(0), []byte(payload))
+}
+
+func quoteCtlArg(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t\n\r'\"\\") {
+		return s
+	}
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	return `"` + escaped + `"`
+}
+
+func resolveOpenCommand(name string, extra []string) []string {
+	if len(extra) > 0 && extra[0] == "--" {
+		extra = extra[1:]
+	}
+	if len(extra) > 0 {
+		return extra
+	}
+	if _, err := exec.LookPath(name); err == nil {
+		return []string{name}
+	}
+	return []string{"/bin/sh"}
+}
+
+func buildSpawnLine(name, pkg string, command []string) string {
+	parts := []string{"spawn", name}
+	if pkg != "" {
+		parts = append(parts, "pkg="+pkg)
+	}
+	quoted := make([]string, len(command))
+	for i, c := range command {
+		quoted[i] = quoteCtlArg(c)
+	}
+	parts = append(parts, "cmd="+quoted[0])
+	parts = append(parts, quoted[1:]...)
+	return strings.Join(parts, " ") + "\n"
+}
+
+func streamConsole(r io.Reader, w io.Writer) error {
+	restore, err := runtime.MakeRaw(os.Stdin.Fd())
+	if err == nil {
+		defer restore()
+	}
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := os.Stdin.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	// Use explicit Read/Write instead of io.Copy(os.Stdout, r) so Go on Linux does not
+	// invoke splice/copy_file_range against a 0-length v9fs stream file (/universe/*/cons).
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if _, werr := os.Stdout.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return nil
+			}
+			return rerr
+		}
+	}
+}
+
+func waitNeedSpawn(readStatus func() ([]byte, error)) bool {
+	for i := 0; i < 50; i++ {
+		data, err := readStatus()
+		if err != nil {
+			return true
+		}
+		if strings.Contains(string(data), "state=running") {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
+}
+
+func cmdOpen(args []string) error {
+	fs := flag.NewFlagSet("open", flag.ContinueOnError)
+	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	pkg := fs.String("pkg", "", "optional store package name for new universe")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: planb open [--sock path] [--pkg name] <universe-or-bin> [-- cmd...]")
+	}
+
+	rawTarget := strings.TrimRight(fs.Arg(0), "/")
+	if rawTarget == "" {
+		return fmt.Errorf("invalid target %q", fs.Arg(0))
+	}
+
+	target := rawTarget
+	if !strings.HasPrefix(target, "/") {
+		target = "/universes/" + target
+	}
+	idx := strings.LastIndex(target, "/")
+	shortName := target[idx+1:]
+	parentCtl := "/ctl"
+	if idx > 0 {
+		prefix := strings.TrimSuffix(target[:idx], "/universes")
+		if prefix != "" {
+			parentCtl = prefix + "/ctl"
+		}
+	}
+	extra := fs.Args()[1:]
+
+	// Inside a Universe: interact directly via mounted /universe/9p tree!
+	if !flagProvided(fs, "sock") && inUniverse() {
+		localDir := universeLocalPath(target)
+		statusPath := filepath.Join(localDir, "status")
+		if waitNeedSpawn(func() ([]byte, error) { return os.ReadFile(statusPath) }) {
+			cmd := resolveOpenCommand(shortName, extra)
+			line := buildSpawnLine(shortName, *pkg, cmd)
+			if err := os.WriteFile(universeLocalPath(parentCtl), []byte(line), 0666); err != nil {
+				return err
+			}
+		}
+
+		consPath := filepath.Join(localDir, "cons")
+		for i := 0; i < 20; i++ {
+			if _, err := os.Stat(consPath); err == nil {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		rFile, err := os.OpenFile(consPath, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer rFile.Close()
+
+		wFile, err := os.OpenFile(consPath, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer wFile.Close()
+
+		return streamConsole(rFile, wFile)
+	}
+
+	// Host OS1 mode: talk over 9P2000 Unix socket.
+	ctrlCli, err := dialClient(*sock)
+	if err != nil {
+		return err
+	}
+	if waitNeedSpawn(func() ([]byte, error) { return ctrlCli.ReadFile(target + "/status") }) {
+		cmd := resolveOpenCommand(shortName, extra)
+		line := buildSpawnLine(shortName, *pkg, cmd)
+		if werr := ctrlCli.WriteFile(parentCtl, []byte(line)); werr != nil {
+			_ = ctrlCli.Close()
+			return werr
+		}
+	}
+	_ = ctrlCli.Close()
+
+	rCli, err := dialClient(*sock)
+	if err != nil {
+		return err
+	}
+	defer rCli.Close()
+
+	wCli, err := dialClient(*sock)
+	if err != nil {
+		return err
+	}
+	defer wCli.Close()
+
+	streamR, err := rCli.OpenStream(target+"/cons", fs9p.OREAD)
+	if err != nil {
+		return err
+	}
+	defer streamR.Close()
+
+	streamW, err := wCli.OpenStream(target+"/cons", fs9p.OWRITE)
+	if err != nil {
+		return err
+	}
+	defer streamW.Close()
+
+	return streamConsole(streamR, streamW)
 }
 
 func cmdEnter(args []string) error {
@@ -312,8 +569,9 @@ func cmdInitChild(args []string) error {
 	pkgLower := fs.String("pkg-lower", "", "read-only package store rootfs for overlayfs")
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
 	uniSock := fs.String("universe-sock", "", "scoped 9P2000 Unix socket mounted at /universe")
+	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, *selfBin, fs.Args())
 }

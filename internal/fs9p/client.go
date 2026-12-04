@@ -3,6 +3,7 @@ package fs9p
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -284,4 +285,103 @@ func (c *Client) List(path string) ([]Stat, error) {
 		stats = append(stats, st)
 	}
 	return stats, nil
+}
+
+type fileStream struct {
+	client *Client
+	fid    uint32
+	iounit uint32
+}
+
+// OpenStream opens a 9P2000 file for streaming reads or writes (e.g. /cons).
+func (c *Client) OpenStream(path string, mode uint8) (io.ReadWriteCloser, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	fid, err := c.walk(path)
+	if err != nil {
+		return nil, err
+	}
+	iounit, err := c.open(fid, mode)
+	if err != nil {
+		c.clunk(fid)
+		return nil, err
+	}
+	return &fileStream{
+		client: c,
+		fid:    fid,
+		iounit: iounit,
+	}, nil
+}
+
+func (s *fileStream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	count := uint32(len(p))
+	if count > s.iounit {
+		count = s.iounit
+	}
+
+	s.client.mu.Lock()
+	defer s.client.mu.Unlock()
+
+	var e enc
+	e.u32(s.fid)
+	e.u64(0)
+	e.u32(count)
+	fr, err := s.client.rpc(Tread, s.client.allocTag(), e.buf)
+	if err != nil {
+		return 0, err
+	}
+	if fr.msgType != Rread {
+		return 0, fmt.Errorf("%w: expected Rread, got %d", ErrProtocol, fr.msgType)
+	}
+	d := dec{b: fr.payload}
+	n := d.u32()
+	if d.err != nil || uint32(len(d.b)) < n {
+		return 0, ErrProtocol
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	copy(p, d.b[:n])
+	return int(n), nil
+}
+
+func (s *fileStream) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for len(p) > 0 {
+		chunk := p
+		if uint32(len(chunk)) > s.iounit {
+			chunk = p[:s.iounit]
+		}
+		s.client.mu.Lock()
+		var e enc
+		e.u32(s.fid)
+		e.u64(0)
+		e.u32(uint32(len(chunk)))
+		e.buf = append(e.buf, chunk...)
+		fr, err := s.client.rpc(Twrite, s.client.allocTag(), e.buf)
+		s.client.mu.Unlock()
+		if err != nil {
+			return written, err
+		}
+		if fr.msgType != Rwrite {
+			return written, fmt.Errorf("%w: expected Rwrite, got %d", ErrProtocol, fr.msgType)
+		}
+		written += len(chunk)
+		p = p[len(chunk):]
+	}
+	return written, nil
+}
+
+func (s *fileStream) Close() error {
+	s.client.mu.Lock()
+	defer s.client.mu.Unlock()
+	s.client.clunk(s.fid)
+	return nil
 }

@@ -9,22 +9,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"planb/internal/fs9p"
 	"planb/internal/store"
 	"planb/internal/universe"
 )
 
-// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits,
-// optional overlayfs + pivot_root isolation for hermetic store packages, and a scoped /universe 9P mount.
+// LinuxSpawner spawns Universes inside isolated Linux namespaces with accounting-only
+// cgroups v2, stacked overlayfs + pivot_root isolation, auto-injected /bin/planb,
+// a scoped /universe 9P2000 mount, and a live PTY console (/cons).
 type LinuxSpawner struct {
-	CgroupRoot string
-	StoreDir   string
-	WorkDir    string
-	Rootless   bool
-	sockSeq    atomic.Int64
+	CgroupRoot   string
+	StoreDir     string
+	WorkDir      string
+	Rootless     bool
+	sockSeq      atomic.Int64
+	mu           sync.Mutex
+	layersByPath map[string][]string
 }
 
 func NewLinuxSpawner(cgroupRoot, storeDir, workDir string, rootless bool) (*LinuxSpawner, error) {
@@ -38,20 +43,51 @@ func NewLinuxSpawner(cgroupRoot, storeDir, workDir string, rootless bool) (*Linu
 		workDir = "/var/lib/planb/work"
 	}
 	return &LinuxSpawner{
-		CgroupRoot: cgroupRoot,
-		StoreDir:   storeDir,
-		WorkDir:    workDir,
-		Rootless:   rootless,
+		CgroupRoot:   cgroupRoot,
+		StoreDir:     storeDir,
+		WorkDir:      workDir,
+		Rootless:     rootless,
+		layersByPath: make(map[string][]string),
 	}, nil
+}
+
+func (s *LinuxSpawner) getLayers(path string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ls := s.layersByPath[path]
+	return append([]string(nil), ls...)
+}
+
+func (s *LinuxSpawner) setLayers(path string, ls []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.layersByPath[path] = append([]string(nil), ls...)
+}
+
+func (s *LinuxSpawner) deleteLayers(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.layersByPath, path)
 }
 
 type linuxProcess struct {
 	cmd         *exec.Cmd
+	spawner     *LinuxSpawner
 	cgroupRoot  string
 	cgroupPath  string
 	overlayBase string
 	uniListener net.Listener
 	uniSock     string
+	cons        *universe.ConsoleStream
+	waitOnce    sync.Once
+}
+
+func (p *linuxProcess) wait() {
+	p.waitOnce.Do(func() {
+		if p.cmd != nil {
+			_ = p.cmd.Wait()
+		}
+	})
 }
 
 func (p *linuxProcess) PID() int {
@@ -61,17 +97,27 @@ func (p *linuxProcess) PID() int {
 	return p.cmd.Process.Pid
 }
 
+func (p *linuxProcess) Console() universe.Console {
+	return p.cons
+}
+
 func (p *linuxProcess) Kill() error {
 	if p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
 	err := p.cmd.Process.Kill()
-	_, _ = p.cmd.Process.Wait()
+	p.wait()
+	if p.cons != nil {
+		_ = p.cons.Close()
+	}
 	if p.uniListener != nil {
 		_ = p.uniListener.Close()
 	}
 	if p.uniSock != "" {
 		_ = os.Remove(p.uniSock)
+	}
+	if p.spawner != nil {
+		p.spawner.deleteLayers(p.cgroupPath)
 	}
 	CleanupCgroup(p.cgroupRoot, p.cgroupPath)
 	CleanupOverlay(p.overlayBase)
@@ -83,30 +129,44 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		return nil, fmt.Errorf("runtime: empty command for universe %q", spec.Name)
 	}
 
-	var pkgLower, overlayBase string
+	var lowers []string
 	if spec.Package != "" {
 		st, err := store.New(s.StoreDir)
 		if err != nil {
 			return nil, err
 		}
-		pkgLower, err = st.Path(spec.Package)
+		pkgLower, err := st.Path(spec.Package)
 		if err != nil {
 			return nil, err
 		}
-		overlayBase, _, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
+		lowers = []string{pkgLower}
+	} else if spec.RootFS == "" && spec.Self != nil && spec.Self.Parent() != nil {
+		if parentLowers := s.getLayers(spec.Self.Parent().Path()); len(parentLowers) > 0 {
+			lowers = parentLowers
+		}
+	}
+
+	var pkgLowerFlag, overlayBase string
+	if len(lowers) > 0 {
+		var upper string
+		overlayBase, upper, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
+		pkgLowerFlag = FormatLowerDirs(lowers)
+		s.setLayers(spec.CgroupPath, StackLowerDirs(upper, lowers))
 	}
 
 	var uniListener net.Listener
 	var uniSock string
-	if spec.Self != nil && (pkgLower != "" || spec.RootFS != "") {
+	if spec.Self != nil && (pkgLowerFlag != "" || spec.RootFS != "") {
 		socksDir := filepath.Join(s.WorkDir, "socks")
 		if err := os.MkdirAll(socksDir, 0755); err != nil {
+			s.deleteLayers(spec.CgroupPath)
 			return nil, fmt.Errorf("runtime: mkdir socks: %w", err)
 		}
 		uniSock = ShortSockPath(s.WorkDir, s.sockSeq.Add(1))
 		_ = os.Remove(uniSock)
 		ln, err := net.Listen("unix", uniSock)
 		if err != nil {
+			s.deleteLayers(spec.CgroupPath)
 			return nil, fmt.Errorf("runtime: listen universe 9p socket: %w", err)
 		}
 		uniListener = ln
@@ -119,13 +179,28 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		}()
 	}
 
-	cleanupOnFail := func() {
+	master, slave, err := OpenPTY()
+	if err != nil {
 		if uniListener != nil {
 			_ = uniListener.Close()
 		}
 		if uniSock != "" {
 			_ = os.Remove(uniSock)
 		}
+		s.deleteLayers(spec.CgroupPath)
+		return nil, err
+	}
+
+	cleanupOnFail := func() {
+		_ = slave.Close()
+		_ = master.Close()
+		if uniListener != nil {
+			_ = uniListener.Close()
+		}
+		if uniSock != "" {
+			_ = os.Remove(uniSock)
+		}
+		s.deleteLayers(spec.CgroupPath)
 		CleanupOverlay(overlayBase)
 	}
 
@@ -133,23 +208,32 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	if spec.RootFS != "" {
 		args = append(args, "--rootfs", spec.RootFS)
 	}
-	if pkgLower != "" {
-		args = append(args, "--pkg-lower", pkgLower, "--overlay-base", overlayBase)
+	if pkgLowerFlag != "" {
+		args = append(args, "--pkg-lower", pkgLowerFlag, "--overlay-base", overlayBase)
 	}
 	if uniSock != "" {
 		args = append(args, "--universe-sock", uniSock)
+	}
+	if selfBin, err := os.Executable(); err == nil && selfBin != "" {
+		if resolved, rerr := filepath.EvalSymlinks(selfBin); rerr == nil {
+			selfBin = resolved
+		}
+		args = append(args, "--self-bin", selfBin)
 	}
 	args = append(args, "--")
 	args = append(args, spec.Command...)
 
 	cmd := exec.Command("/proc/self/exe", args...)
-	cmd.Stdin = nil
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdin = slave
+	cmd.Stdout = slave
+	cmd.Stderr = slave
 
 	flags := uintptr(syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC)
 	attr := &syscall.SysProcAttr{
 		Cloneflags: flags,
+		Setsid:     true,
+		Setctty:    true,
+		Ctty:       0,
 	}
 	if s.Rootless {
 		attr.Cloneflags |= syscall.CLONE_NEWUSER
@@ -166,6 +250,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		cleanupOnFail()
 		return nil, fmt.Errorf("runtime: start child %q: %w", spec.Name, err)
 	}
+	_ = slave.Close()
 
 	var appliedCgroupRoot string
 	if s.CgroupRoot != "" && !s.Rootless {
@@ -173,20 +258,45 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
-			cleanupOnFail()
+			_ = master.Close()
+			if uniListener != nil {
+				_ = uniListener.Close()
+			}
+			if uniSock != "" {
+				_ = os.Remove(uniSock)
+			}
+			s.deleteLayers(spec.CgroupPath)
+			CleanupOverlay(overlayBase)
 			return nil, err
 		}
 		appliedCgroupRoot = s.CgroupRoot
 	}
 
-	return &linuxProcess{
+	cons := universe.NewConsoleStream(master, nil)
+	proc := &linuxProcess{
 		cmd:         cmd,
+		spawner:     s,
 		cgroupRoot:  appliedCgroupRoot,
 		cgroupPath:  spec.CgroupPath,
 		overlayBase: overlayBase,
 		uniListener: uniListener,
 		uniSock:     uniSock,
-	}, nil
+		cons:        cons,
+	}
+
+	// Auto-cleanup Universe resources once its root process exits.
+	go func() {
+		proc.wait()
+		if spec.Self != nil {
+			spec.Self.MarkStopped()
+		}
+		cons.WaitDrained(500 * time.Millisecond)
+		if spec.Self != nil {
+			_ = spec.Self.Kill()
+		}
+	}()
+
+	return proc, nil
 }
 
 // Usage reads live bottom-up cgroups v2 memory and CPU usage for cgroupPath (self + descendants).
@@ -205,7 +315,7 @@ func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase, uniSock string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, command []string) error {
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
 	}
@@ -235,6 +345,10 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock string, command []st
 
 	if rootFS != "" {
 		mountMinimalDev(rootFS)
+		if err := injectPlanBBinary(rootFS, selfBin); err != nil {
+			return fmt.Errorf("init-child: inject /bin/planb: %w", err)
+		}
+		copyHostDNS(rootFS)
 		if uniSock != "" {
 			uniDir := filepath.Join(rootFS, "universe")
 			if err := os.MkdirAll(uniDir, 0755); err != nil {
@@ -275,6 +389,48 @@ func Enter(pid int, command []string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func injectPlanBBinary(rootFS, selfBin string) error {
+	if selfBin == "" {
+		exe, err := os.Executable()
+		if err != nil || exe == "" {
+			exe = "/proc/self/exe"
+		}
+		selfBin = exe
+	}
+	binDir := filepath.Join(rootFS, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", binDir, err)
+	}
+	dst := filepath.Join(binDir, "planb")
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0755)
+	if err != nil {
+		return fmt.Errorf("create mountpoint %s: %w", dst, err)
+	}
+	_ = f.Close()
+	if err := syscall.Mount(selfBin, dst, "", syscall.MS_BIND, ""); err != nil {
+		_ = os.Remove(dst)
+		return fmt.Errorf("bind-mount %s -> %s: %w", selfBin, dst, err)
+	}
+	_ = syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
+	return nil
+}
+
+func copyHostDNS(rootFS string) {
+	data, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil || len(data) == 0 {
+		return
+	}
+	etcDir := filepath.Join(rootFS, "etc")
+	if err := os.MkdirAll(etcDir, 0755); err != nil {
+		return
+	}
+	dst := filepath.Join(etcDir, "resolv.conf")
+	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
+		return
+	}
+	_ = os.WriteFile(dst, data, 0644)
 }
 
 func mountMinimalDev(rootFS string) {

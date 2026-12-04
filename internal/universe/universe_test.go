@@ -2,9 +2,11 @@ package universe_test
 
 import (
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"planb/internal/universe"
 )
@@ -251,5 +253,106 @@ func TestParseStatusPID(t *testing.T) {
 	}
 	if _, err := universe.ParseStatusPID("name=root\nstate=running\npid=0\n"); err == nil {
 		t.Fatalf("expected error for pid=0")
+	}
+}
+
+type consoleFakeProc struct {
+	fakeProc
+	cons universe.Console
+}
+
+func (p *consoleFakeProc) Console() universe.Console { return p.cons }
+
+type consoleFakeSpawner struct {
+	cons universe.Console
+}
+
+func (s *consoleFakeSpawner) Spawn(_ universe.Spec) (universe.Process, error) {
+	return &consoleFakeProc{fakeProc: fakeProc{pid: 77}, cons: s.cons}, nil
+}
+
+func TestUniverseParentAndConsole(t *testing.T) {
+	cs := universe.NewConsoleStream(nil, nil)
+	defer cs.Close()
+
+	root, err := universe.NewRoot("root", &consoleFakeSpawner{cons: cs})
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	if root.Parent() != nil {
+		t.Fatalf("expected root.Parent() == nil")
+	}
+	child, err := root.SpawnChild(universe.Spec{Name: "app", Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatalf("SpawnChild: %v", err)
+	}
+	if child.Parent() != root {
+		t.Fatalf("expected child.Parent() == root")
+	}
+	if child.Console() != cs {
+		t.Fatalf("expected child.Console() == cs")
+	}
+}
+
+func TestUniverseConsoleDoneAndMarkStoppedKill(t *testing.T) {
+	outR, outW := io.Pipe()
+	inR, inW := io.Pipe()
+	defer inR.Close()
+	defer inW.Close()
+
+	cs := universe.NewConsoleStream(&struct {
+		io.Reader
+		io.Writer
+		io.Closer
+	}{
+		Reader: outR,
+		Writer: inW,
+		Closer: outR,
+	}, nil)
+	defer cs.Close()
+
+	spawner := &consoleFakeSpawner{cons: cs}
+	root, err := universe.NewRoot("root", spawner)
+	if err != nil {
+		t.Fatalf("NewRoot: %v", err)
+	}
+	child, err := root.SpawnChild(universe.Spec{Name: "app", Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatalf("SpawnChild: %v", err)
+	}
+	if child.State() != universe.StateRunning {
+		t.Fatalf("initial State = %s, want running", child.State())
+	}
+
+	// Backend EOF must immediately flip State() and Status() to stopped even before Kill().
+	_ = outW.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if child.State() == universe.StateStopped {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if child.State() != universe.StateStopped {
+		t.Fatalf("State after console EOF = %s, want stopped", child.State())
+	}
+	if !strings.Contains(child.Status(), "state=stopped\n") {
+		t.Fatalf("Status after console EOF missing state=stopped:\n%s", child.Status())
+	}
+
+	// MarkStopped followed by Kill must still remove the child and tear down its process.
+	child2, err := root.SpawnChild(universe.Spec{Name: "app2", Command: []string{"/bin/sh"}})
+	if err != nil {
+		t.Fatalf("SpawnChild app2: %v", err)
+	}
+	child2.MarkStopped()
+	if child2.State() != universe.StateStopped {
+		t.Fatalf("app2 State after MarkStopped = %s, want stopped", child2.State())
+	}
+	if err := child2.Kill(); err != nil {
+		t.Fatalf("app2 Kill after MarkStopped: %v", err)
+	}
+	if _, ok := root.Child("app2"); ok {
+		t.Fatalf("expected app2 removed from root after MarkStopped + Kill")
 	}
 }

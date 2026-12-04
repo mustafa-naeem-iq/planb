@@ -22,22 +22,19 @@ go build -o bin/planb ./cmd/planb
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/planb-linux-arm64 ./cmd/planb
 ```
 
-## Quick Demo (Linux with Dynamic Usage & Hermetic Python)
+## Quick Demo (Recursive `planb open` + Inherited Store Packages)
 
 ```bash
 # Pull Python 3.12 directly into PlanB's hermetic store
 sudo ./bin/planb-linux-arm64 pull --as python python:3.12-alpine
 
-# Serve root Universe and mount its 9P2000 control tree natively
+# Serve root Universe
 sudo ./bin/planb-linux-arm64 serve --name root --sock /tmp/planb.sock &
-sudo mount -t 9p -o trans=unix,version=9p2000,uname=planb /tmp/planb.sock /mnt/planb
 
-# Spawn an isolated Python Universe dynamically (no static mem/cpu caps)
-echo "spawn outer pkg=python cmd=python3 -c '...'" > /mnt/planb/ctl
-cat /mnt/planb/universes/outer/status
-cat /mnt/planb/universes/outer/usage
+# Open an interactive shell inside a new Universe 'uni1' (inherits /bin/planb automatically)
+sudo ./bin/planb-linux-arm64 open --pkg python uni1
 
-# Inside 'outer', code can spawn 'inner' by writing directly to /universe/ctl,
-# and you can enter any running Universe interactively or with a command:
-sudo ./bin/planb-linux-arm64 enter /universes/outer/universes/inner -- /bin/sh
+# Inside uni1, install any tool (e.g., apk add nano) and open it directly as a child Universe:
+apk add --no-cache nano
+planb open nano
 ```
