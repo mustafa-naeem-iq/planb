@@ -1,17 +1,22 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	goruntime "runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"planb/internal/alloc"
 	"planb/internal/fs9p"
 	"planb/internal/runtime"
+	"planb/internal/store"
 	"planb/internal/universe"
 )
 
@@ -25,6 +30,10 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = cmdServe(os.Args[2:])
+	case "pull":
+		err = cmdPull(os.Args[2:])
+	case "store":
+		err = cmdStore(os.Args[2:])
 	case "ls":
 		err = cmdLS(os.Args[2:])
 	case "cat":
@@ -48,7 +57,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `PlanB — Recursive Plan 9 / 9P2000 Universe Runtime
 
 Usage:
-  planb serve [--name root] [--mem 2G] [--cpu 100%] [--sock /tmp/planb.sock] [--dry-run] [--rootless]
+  planb serve [--name root] [--mem 2G] [--cpu 100%] [--sock /tmp/planb.sock] [--store /var/lib/planb/store] [--work /var/lib/planb/work] [--dry-run] [--rootless]
+  planb pull  [--store /var/lib/planb/store] [--as <name>] [--arch <arm64|amd64>] <image-ref>
+  planb store [--store /var/lib/planb/store]
   planb ls    [--sock /tmp/planb.sock] <path>
   planb cat   [--sock /tmp/planb.sock] <path>
   planb write [--sock /tmp/planb.sock] <path> <text...>`)
@@ -61,6 +72,8 @@ func cmdServe(args []string) error {
 	cpuStr := fs.String("cpu", "100%", "root CPU limit (e.g. 30%, 100%, 500m)")
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup/planb", "Linux cgroups v2 root directory")
+	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
+	workDir := fs.String("work", "/var/lib/planb/work", "per-universe overlayfs scratch directory")
 	dryRun := fs.Bool("dry-run", false, "simulate child processes in memory (for macOS/local testing)")
 	rootless := fs.Bool("rootless", false, "enable Linux user namespaces (CLONE_NEWUSER)")
 	if err := fs.Parse(args); err != nil {
@@ -80,7 +93,7 @@ func cmdServe(args []string) error {
 	if *dryRun {
 		spawner = runtime.NewDryRunSpawner()
 	} else {
-		spawner, err = runtime.NewLinuxSpawner(*cgroupRoot, *rootless)
+		spawner, err = runtime.NewLinuxSpawner(*cgroupRoot, *storeDir, *workDir, *rootless)
 		if err != nil {
 			return err
 		}
@@ -119,6 +132,64 @@ func cmdServe(args []string) error {
 		return nil
 	}
 	return err
+}
+
+func cmdPull(args []string) error {
+	fs := flag.NewFlagSet("pull", flag.ContinueOnError)
+	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
+	pkgName := fs.String("as", "", "package name in store (defaults to image name)")
+	arch := fs.String("arch", goruntime.GOARCH, "target Linux architecture (arm64, amd64)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return fmt.Errorf("usage: planb pull [--store dir] [--as name] [--arch arch] <image-ref>")
+	}
+	ref := fs.Arg(0)
+	name := *pkgName
+	if name == "" {
+		name = store.DefaultPackageName(ref)
+	}
+
+	st, err := store.New(*storeDir)
+	if err != nil {
+		return err
+	}
+	dest, err := st.TargetPath(name)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(os.Stderr, "planb: pulling %s (linux/%s) into %s...\n", ref, *arch, dest)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	client := &http.Client{Timeout: 2 * time.Minute}
+	if err := store.PullOCI(ctx, client, ref, *arch, dest); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "planb: installed package %q at %s\n", name, dest)
+	return nil
+}
+
+func cmdStore(args []string) error {
+	fs := flag.NewFlagSet("store", flag.ContinueOnError)
+	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := store.New(*storeDir)
+	if err != nil {
+		return err
+	}
+	pkgs, err := st.List()
+	if err != nil {
+		return err
+	}
+	for _, p := range pkgs {
+		fmt.Println(p)
+	}
+	return nil
 }
 
 func dialClient(sock string) (*fs9p.Client, error) {
@@ -206,8 +277,10 @@ func cmdInitChild(args []string) error {
 	fs := flag.NewFlagSet("init-child", flag.ContinueOnError)
 	name := fs.String("name", "universe", "child universe hostname")
 	rootFS := fs.String("rootfs", "", "optional rootfs directory for pivot_root")
+	pkgLower := fs.String("pkg-lower", "", "read-only package store rootfs for overlayfs")
+	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, fs.Args())
 }

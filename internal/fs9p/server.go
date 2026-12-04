@@ -66,7 +66,7 @@ func (n *vnode) qid() Qid {
 func (n *vnode) readBytes() []byte {
 	switch n.kind {
 	case kindCtlFile:
-		return []byte("commands: spawn <name> mem=<size> cpu=<quota> [rootfs=<path>] [cmd=<...>] | limit [mem=<size>] [cpu=<quota>] | kill\n")
+		return []byte("commands: spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<...>] | limit [mem=<size>] [cpu=<quota>] | kill\n")
 	case kindStatusFile:
 		return []byte(n.universe.Status())
 	case kindLimitMemFile:

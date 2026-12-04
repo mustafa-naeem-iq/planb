@@ -1,0 +1,267 @@
+package store_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"planb/internal/store"
+)
+
+type tarEntry struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+	mode     int64
+}
+
+func makeGzipTar(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			if e.typeflag == tar.TypeDir {
+				mode = 0755
+			} else {
+				mode = 0644
+			}
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Size:     int64(len(e.body)),
+			Mode:     mode,
+			Linkname: e.linkname,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("WriteHeader(%s): %v", e.name, err)
+		}
+		if e.typeflag == tar.TypeReg && len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("Write(%s): %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestStoreExtractLayerAndWhiteouts(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	dest := filepath.Join(st.Root(), "demo")
+	layer1 := makeGzipTar(t, []tarEntry{
+		{name: "usr", typeflag: tar.TypeDir},
+		{name: "usr/bin", typeflag: tar.TypeDir},
+		{name: "usr/bin/hello", typeflag: tar.TypeReg, body: "#!/bin/sh\necho hi\n", mode: 0755},
+		{name: "bin", typeflag: tar.TypeDir},
+		{name: "bin/hello", typeflag: tar.TypeSymlink, linkname: "../usr/bin/hello"},
+		{name: "etc", typeflag: tar.TypeDir},
+		{name: "etc/old.conf", typeflag: tar.TypeReg, body: "old=1"},
+		{name: "etc/keep.conf", typeflag: tar.TypeReg, body: "keep=1"},
+		{name: "dir", typeflag: tar.TypeDir},
+		{name: "dir/a.txt", typeflag: tar.TypeReg, body: "a"},
+	})
+	if err := store.ExtractGzipLayer(dest, bytes.NewReader(layer1)); err != nil {
+		t.Fatalf("ExtractGzipLayer(layer1): %v", err)
+	}
+
+	layer2 := makeGzipTar(t, []tarEntry{
+		{name: "etc/.wh.old.conf", typeflag: tar.TypeReg},
+		{name: "dir/.wh..wh..opq", typeflag: tar.TypeReg},
+		{name: "dir/b.txt", typeflag: tar.TypeReg, body: "b"},
+	})
+	if err := store.ExtractGzipLayer(dest, bytes.NewReader(layer2)); err != nil {
+		t.Fatalf("ExtractGzipLayer(layer2): %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dest, "etc/old.conf")); !os.IsNotExist(err) {
+		t.Fatalf("expected etc/old.conf deleted by whiteout")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "etc/keep.conf")); err != nil {
+		t.Fatalf("expected etc/keep.conf preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "dir/a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected dir/a.txt cleared by opaque whiteout")
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "dir/b.txt")); err != nil || string(got) != "b" {
+		t.Fatalf("expected dir/b.txt == 'b', got %q (%v)", string(got), err)
+	}
+	linkTarget, err := os.Readlink(filepath.Join(dest, "bin/hello"))
+	if err != nil || linkTarget != "../usr/bin/hello" {
+		t.Fatalf("expected symlink ../usr/bin/hello, got %q (%v)", linkTarget, err)
+	}
+
+	// Path traversal entry must fail cleanly.
+	badLayer := makeGzipTar(t, []tarEntry{
+		{name: "../../evil", typeflag: tar.TypeReg, body: "pwn"},
+	})
+	if err := store.ExtractGzipLayer(dest, bytes.NewReader(badLayer)); err == nil {
+		t.Fatalf("expected path traversal error")
+	}
+}
+
+func TestParseRef(t *testing.T) {
+	cases := []struct {
+		ref      string
+		registry string
+		repo     string
+		tag      string
+	}{
+		{"python:3.12-alpine", "registry-1.docker.io", "library/python", "3.12-alpine"},
+		{"alpine", "registry-1.docker.io", "library/alpine", "latest"},
+		{"ghcr.io/org/tool:v1.2", "ghcr.io", "org/tool", "v1.2"},
+		{"myuser/myapp:dev", "registry-1.docker.io", "myuser/myapp", "dev"},
+	}
+	for _, tc := range cases {
+		reg, repo, tag := store.ParseRef(tc.ref)
+		if reg != tc.registry || repo != tc.repo || tag != tc.tag {
+			t.Errorf("ParseRef(%q) = (%q, %q, %q), want (%q, %q, %q)",
+				tc.ref, reg, repo, tag, tc.registry, tc.repo, tc.tag)
+		}
+	}
+}
+
+func sha256Digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func TestPullOCIMockRegistry(t *testing.T) {
+	armLayer := makeGzipTar(t, []tarEntry{
+		{name: "usr/local/bin", typeflag: tar.TypeDir},
+		{name: "usr/local/bin/py-mock", typeflag: tar.TypeReg, body: "ok\n", mode: 0755},
+	})
+	armLayerDigest := sha256Digest(armLayer)
+
+	armManifestBytes, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+		"layers": []map[string]any{
+			{
+				"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+				"digest":    armLayerDigest,
+				"size":      len(armLayer),
+			},
+		},
+	})
+	armManifestDigest := sha256Digest(armManifestBytes)
+
+	indexBytes, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.index.v1+json",
+		"manifests": []map[string]any{
+			{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+				"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+			},
+			{
+				"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest":    armManifestDigest,
+				"platform":  map[string]string{"os": "linux", "architecture": "arm64"},
+			},
+		},
+	})
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"token":"secret-token"}`))
+		case "/v2/library/demo/manifests/latest":
+			if r.Header.Get("Authorization") != "Bearer secret-token" {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry",scope="repository:library/demo:pull"`, srvURL))
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			_, _ = w.Write(indexBytes)
+		case "/v2/library/demo/manifests/" + armManifestDigest:
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_, _ = w.Write(armManifestBytes)
+		case "/v2/library/demo/blobs/" + armLayerDigest:
+			_, _ = w.Write(armLayer)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+
+	dest := filepath.Join(st.Root(), "demo")
+	if err := store.PullOCI(context.Background(), srv.Client(), host+"/library/demo:latest", "arm64", dest); err != nil {
+		t.Fatalf("PullOCI failed: %v", err)
+	}
+
+	pkgs, err := st.List()
+	if err != nil || len(pkgs) != 1 || pkgs[0] != "demo" {
+		t.Fatalf("st.List() = %v (%v), want [demo]", pkgs, err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "usr/local/bin/py-mock"))
+	if err != nil || string(got) != "ok\n" {
+		t.Fatalf("extracted file mismatch: %q (%v)", string(got), err)
+	}
+
+	// Verify digest mismatch fails cleanly without leaving target directory.
+	badManifestBytes, _ := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.manifest.v1+json",
+		"layers": []map[string]any{
+			{
+				"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+				"digest":    "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+				"size":      len(armLayer),
+			},
+		},
+	})
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/library/bad/manifests/latest":
+			_, _ = w.Write(badManifestBytes)
+		case "/v2/library/bad/blobs/sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff":
+			_, _ = w.Write(armLayer) // wrong bytes for digest!
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer badSrv.Close()
+	badHost := strings.TrimPrefix(badSrv.URL, "http://")
+	badDest := filepath.Join(st.Root(), "bad")
+	if err := store.PullOCI(context.Background(), badSrv.Client(), badHost+"/library/bad:latest", "arm64", badDest); err == nil {
+		t.Fatalf("expected digest mismatch error")
+	}
+	if _, err := os.Stat(badDest); !os.IsNotExist(err) {
+		t.Fatalf("expected no partial package left at %s", badDest)
+	}
+}

@@ -9,29 +9,42 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"planb/internal/store"
 	"planb/internal/universe"
 )
 
-// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits.
+// LinuxSpawner spawns Universes inside isolated Linux namespaces with hierarchical cgroups v2 limits
+// and optional overlayfs + pivot_root isolation for hermetic store packages.
 type LinuxSpawner struct {
 	CgroupRoot string
+	StoreDir   string
+	WorkDir    string
 	Rootless   bool
 }
 
-func NewLinuxSpawner(cgroupRoot string, rootless bool) (*LinuxSpawner, error) {
+func NewLinuxSpawner(cgroupRoot, storeDir, workDir string, rootless bool) (*LinuxSpawner, error) {
 	if cgroupRoot == "" {
 		cgroupRoot = "/sys/fs/cgroup/planb"
 	}
+	if storeDir == "" {
+		storeDir = "/var/lib/planb/store"
+	}
+	if workDir == "" {
+		workDir = "/var/lib/planb/work"
+	}
 	return &LinuxSpawner{
 		CgroupRoot: cgroupRoot,
+		StoreDir:   storeDir,
+		WorkDir:    workDir,
 		Rootless:   rootless,
 	}, nil
 }
 
 type linuxProcess struct {
-	cmd        *exec.Cmd
-	cgroupRoot string
-	cgroupPath string
+	cmd         *exec.Cmd
+	cgroupRoot  string
+	cgroupPath  string
+	overlayBase string
 }
 
 func (p *linuxProcess) PID() int {
@@ -48,6 +61,7 @@ func (p *linuxProcess) Kill() error {
 	err := p.cmd.Process.Kill()
 	_, _ = p.cmd.Process.Wait()
 	CleanupCgroup(p.cgroupRoot, p.cgroupPath)
+	CleanupOverlay(p.overlayBase)
 	return err
 }
 
@@ -56,9 +70,25 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		return nil, fmt.Errorf("runtime: empty command for universe %q", spec.Name)
 	}
 
+	var pkgLower, overlayBase string
+	if spec.Package != "" {
+		st, err := store.New(s.StoreDir)
+		if err != nil {
+			return nil, err
+		}
+		pkgLower, err = st.Path(spec.Package)
+		if err != nil {
+			return nil, err
+		}
+		overlayBase, _, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
+	}
+
 	args := []string{"init-child", "--name", spec.Name}
 	if spec.RootFS != "" {
 		args = append(args, "--rootfs", spec.RootFS)
+	}
+	if pkgLower != "" {
+		args = append(args, "--pkg-lower", pkgLower, "--overlay-base", overlayBase)
 	}
 	args = append(args, "--")
 	args = append(args, spec.Command...)
@@ -84,30 +114,32 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	cmd.SysProcAttr = attr
 
 	if err := cmd.Start(); err != nil {
+		CleanupOverlay(overlayBase)
 		return nil, fmt.Errorf("runtime: start child %q: %w", spec.Name, err)
 	}
 
-	// Best-effort cgroups v2 attachment when running with cgroup controller permissions.
 	var appliedCgroupRoot string
 	if s.CgroupRoot != "" && !s.Rootless {
 		if err := ApplyCgroupLimits(s.CgroupRoot, spec.CgroupPath, spec.Resources, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
+			CleanupOverlay(overlayBase)
 			return nil, err
 		}
 		appliedCgroupRoot = s.CgroupRoot
 	}
 
 	return &linuxProcess{
-		cmd:        cmd,
-		cgroupRoot: appliedCgroupRoot,
-		cgroupPath: spec.CgroupPath,
+		cmd:         cmd,
+		cgroupRoot:  appliedCgroupRoot,
+		cgroupPath:  spec.CgroupPath,
+		overlayBase: overlayBase,
 	}, nil
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase string, command []string) error {
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
 	}
@@ -120,11 +152,32 @@ func InitChild(name, rootFS string, command []string) error {
 		return fmt.Errorf("init-child: mount private /: %w", err)
 	}
 
+	if pkgLower != "" && overlayBase != "" {
+		upper := filepath.Join(overlayBase, "upper")
+		work := filepath.Join(overlayBase, "work")
+		merged := filepath.Join(overlayBase, "merged")
+		for _, d := range []string{upper, work, merged} {
+			if err := os.MkdirAll(d, 0755); err != nil {
+				return fmt.Errorf("init-child: overlay mkdir %s: %w", d, err)
+			}
+		}
+		if err := syscall.Mount("overlay", merged, "overlay", 0, OverlayMountData(pkgLower, upper, work)); err != nil {
+			return fmt.Errorf("init-child: mount overlay: %w", err)
+		}
+		rootFS = merged
+	}
+
 	if rootFS != "" {
+		mountMinimalDev(rootFS)
 		if err := pivotInto(rootFS); err != nil {
 			return fmt.Errorf("init-child: pivot_root: %w", err)
 		}
+		_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+		if os.Getenv("HOME") == "" {
+			_ = os.Setenv("HOME", "/root")
+		}
 	}
+
 	if err := os.MkdirAll("/proc", 0555); err == nil {
 		_ = syscall.Mount("proc", "/proc", "proc", 0, "")
 	}
@@ -134,6 +187,21 @@ func InitChild(name, rootFS string, command []string) error {
 		return fmt.Errorf("init-child: lookpath %q: %w", command[0], err)
 	}
 	return syscall.Exec(binPath, command, os.Environ())
+}
+
+func mountMinimalDev(rootFS string) {
+	devDir := filepath.Join(rootFS, "dev")
+	if err := os.MkdirAll(devDir, 0755); err != nil {
+		return
+	}
+	for _, name := range []string{"null", "zero", "random", "urandom"} {
+		src := filepath.Join("/dev", name)
+		dst := filepath.Join(devDir, name)
+		if f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0666); err == nil {
+			_ = f.Close()
+			_ = syscall.Mount(src, dst, "", syscall.MS_BIND, "")
+		}
+	}
 }
 
 func pivotInto(newRoot string) error {

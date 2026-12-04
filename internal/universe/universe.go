@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"planb/internal/alloc"
 )
@@ -29,6 +30,7 @@ type Spec struct {
 	Name       string
 	Command    []string
 	RootFS     string
+	Package    string
 	Resources  alloc.Resources
 	CgroupPath string
 }
@@ -51,6 +53,7 @@ type Universe struct {
 	state    State
 	command  []string
 	rootFS   string
+	pkg      string
 	parent   *Universe
 	alloc    *alloc.Allocator
 	children map[string]*Universe
@@ -120,6 +123,18 @@ func (u *Universe) Resources() alloc.Resources { return u.alloc.Total() }
 func (u *Universe) Allocated() alloc.Resources { return u.alloc.Allocated() }
 func (u *Universe) Available() alloc.Resources { return u.alloc.Available() }
 
+func (u *Universe) Package() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.pkg
+}
+
+func (u *Universe) Command() []string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return append([]string(nil), u.command...)
+}
+
 func (u *Universe) Child(name string) (*Universe, bool) {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
@@ -166,6 +181,11 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 	if err := validateName(spec.Name); err != nil {
 		return nil, err
 	}
+	if spec.Package != "" {
+		if err := validateName(spec.Package); err != nil {
+			return nil, fmt.Errorf("%w: invalid package name %q", ErrInvalidName, spec.Package)
+		}
+	}
 	if err := spec.Resources.Validate(); err != nil {
 		return nil, err
 	}
@@ -211,6 +231,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		state:    StateRunning,
 		command:  cmdCopy,
 		rootFS:   spec.RootFS,
+		pkg:      spec.Package,
 		parent:   u,
 		alloc:    childAlloc,
 		children: make(map[string]*Universe),
@@ -332,6 +353,7 @@ func (u *Universe) Status() string {
 	state := u.state
 	cmd := strings.Join(u.command, " ")
 	rootFS := u.rootFS
+	pkg := u.pkg
 	childCount := len(u.children)
 	pid := 0
 	if u.proc != nil {
@@ -354,6 +376,9 @@ func (u *Universe) Status() string {
 	if rootFS != "" {
 		fmt.Fprintf(&sb, "rootfs=%s\n", rootFS)
 	}
+	if pkg != "" {
+		fmt.Fprintf(&sb, "pkg=%s\n", pkg)
+	}
 	if cmd != "" {
 		fmt.Fprintf(&sb, "cmd=%s\n", cmd)
 	}
@@ -361,7 +386,7 @@ func (u *Universe) Status() string {
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:
-//   - spawn <name> mem=<size> cpu=<quota> [rootfs=<path>] [cmd=<exec args...>]
+//   - spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<exec args...>]
 //   - limit [mem=<size>] [cpu=<quota>]
 //   - kill
 func (u *Universe) ExecCtl(line string) (string, error) {
@@ -369,7 +394,13 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 	if trimmed == "" {
 		return "", fmt.Errorf("%w: empty command", ErrInvalidCommand)
 	}
-	fields := strings.Fields(trimmed)
+	fields, err := splitCtlFields(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if len(fields) == 0 {
+		return "", fmt.Errorf("%w: empty command", ErrInvalidCommand)
+	}
 	verb := fields[0]
 
 	switch verb {
@@ -381,7 +412,7 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 
 	case "spawn":
 		if len(fields) < 2 {
-			return "", fmt.Errorf("%w: usage: spawn <name> mem=<size> cpu=<quota> [rootfs=<path>] [cmd=<...>]", ErrInvalidCommand)
+			return "", fmt.Errorf("%w: usage: spawn <name> mem=<size> cpu=<quota> [pkg=<name>] [rootfs=<path>] [cmd=<...>]", ErrInvalidCommand)
 		}
 		spec := Spec{Name: fields[1]}
 		for i := 2; i < len(fields); i++ {
@@ -399,6 +430,8 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 					return "", err
 				}
 				spec.Resources.CPUMilli = v
+			case strings.HasPrefix(tok, "pkg="):
+				spec.Package = strings.TrimPrefix(tok, "pkg=")
 			case strings.HasPrefix(tok, "rootfs="):
 				spec.RootFS = strings.TrimPrefix(tok, "rootfs=")
 			case strings.HasPrefix(tok, "cmd="):
@@ -453,4 +486,66 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: unknown verb %q", ErrInvalidCommand, verb)
 	}
+}
+
+func splitCtlFields(s string) ([]string, error) {
+	var fields []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case inSingle:
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+		case inDouble:
+			if r == '"' {
+				inDouble = false
+			} else if r == '\\' && i+1 < len(runes) && (runes[i+1] == '"' || runes[i+1] == '\\') {
+				i++
+				cur.WriteRune(runes[i])
+			} else {
+				cur.WriteRune(r)
+			}
+		default:
+			if unicode.IsSpace(r) {
+				if inToken {
+					fields = append(fields, cur.String())
+					cur.Reset()
+					inToken = false
+				}
+				continue
+			}
+			inToken = true
+			switch r {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '\\':
+				if i+1 >= len(runes) {
+					return nil, fmt.Errorf("%w: trailing backslash", ErrInvalidCommand)
+				}
+				i++
+				cur.WriteRune(runes[i])
+			default:
+				cur.WriteRune(r)
+			}
+		}
+	}
+
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("%w: unterminated quote", ErrInvalidCommand)
+	}
+	if inToken {
+		fields = append(fields, cur.String())
+	}
+	return fields, nil
 }

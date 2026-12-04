@@ -187,3 +187,55 @@ func TestExecCtlProtocol(t *testing.T) {
 		t.Fatalf("expected nano removed after ctl kill")
 	}
 }
+
+func TestExecCtlQuotedArgsAndPackage(t *testing.T) {
+	spawner := newFakeSpawner()
+	root, err := universe.NewRoot("root", alloc.Resources{MemoryBytes: 2 * alloc.GiB, CPUMilli: 1000}, spawner)
+	if err != nil {
+		t.Fatalf("NewRoot failed: %v", err)
+	}
+
+	// Single quotes inside cmd= and pkg=
+	if _, err := root.ExecCtl(`spawn py mem=128M cpu=20% pkg=python cmd=python3 -c 'print(40+2)'`); err != nil {
+		t.Fatalf("ExecCtl quoted spawn failed: %v", err)
+	}
+	py, ok := root.Child("py")
+	if !ok {
+		t.Fatalf("expected child 'py' to exist")
+	}
+	if py.Package() != "python" {
+		t.Fatalf("py.Package() = %q, want python", py.Package())
+	}
+	wantCmd := []string{"python3", "-c", "print(40+2)"}
+	gotCmd := py.Command()
+	if len(gotCmd) != len(wantCmd) {
+		t.Fatalf("py.Command() = %#v, want %#v", gotCmd, wantCmd)
+	}
+	for i := range wantCmd {
+		if gotCmd[i] != wantCmd[i] {
+			t.Fatalf("py.Command()[%d] = %q, want %q", i, gotCmd[i], wantCmd[i])
+		}
+	}
+	if !strings.Contains(py.Status(), "pkg=python\n") {
+		t.Fatalf("expected Status() to contain pkg=python, got:\n%s", py.Status())
+	}
+
+	// Double quotes with embedded spaces and escaped quotes
+	if _, err := root.ExecCtl(`spawn sh1 mem=64M cpu=10% cmd=/bin/sh -c "echo \"hello world\""`); err != nil {
+		t.Fatalf("ExecCtl double-quoted spawn failed: %v", err)
+	}
+	sh1, ok := root.Child("sh1")
+	if !ok {
+		t.Fatalf("expected child 'sh1' to exist")
+	}
+	wantSh := []string{"/bin/sh", "-c", `echo "hello world"`}
+	gotSh := sh1.Command()
+	if len(gotSh) != len(wantSh) || gotSh[0] != wantSh[0] || gotSh[1] != wantSh[1] || gotSh[2] != wantSh[2] {
+		t.Fatalf("sh1.Command() = %#v, want %#v", gotSh, wantSh)
+	}
+
+	// Unterminated quote must return ErrInvalidCommand
+	if _, err := root.ExecCtl(`spawn bad mem=64M cpu=10% cmd=python3 -c 'unterminated`); !errors.Is(err, universe.ErrInvalidCommand) {
+		t.Fatalf("expected ErrInvalidCommand on unterminated quote, got %v", err)
+	}
+}
