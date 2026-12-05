@@ -34,8 +34,8 @@ sudo planb pull --as alpine alpine:latest
 # Serve root Universe on /srv/planb
 sudo planb serve --name root &
 
-# Open a Universe (uses host net by default; pass --net none for air-gapped sandbox)
-sudo planb open --pkg alpine uni1
+# Open a Universe (defaults to alpine pkg and host net; pass --net none for air-gapped sandbox)
+sudo planb open uni1
 
 # Inside uni1, spawn a child Universe inheriting uni1's rootfs
 planb open /bin/sh

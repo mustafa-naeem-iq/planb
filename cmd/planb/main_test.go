@@ -207,3 +207,27 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 		t.Fatalf("expected valid myapp.univ at %s: ok=%v err=%v manifest=%+v", projOut, ok, err, info.Manifest)
 	}
 }
+
+func TestDefaultOpenPkg(t *testing.T) {
+	cases := []struct {
+		name        string
+		pkgFlag     string
+		pkgExplicit bool
+		insideUniv  bool
+		isProject   bool
+		parentCtl   string
+		want        string
+	}{
+		{"host_top_level_default", "", false, false, false, "/ctl", "alpine"},
+		{"explicit_empty", "", true, false, false, "/ctl", ""},
+		{"explicit_ubuntu", "ubuntu", true, false, false, "/ctl", "ubuntu"},
+		{"inside_universe", "", false, true, false, "/ctl", ""},
+		{"host_nested_child", "", false, false, false, "/sub/uni1/ctl", ""},
+		{"project_without_pkg", "", false, false, true, "/ctl", ""},
+	}
+	for _, tc := range cases {
+		if got := defaultOpenPkg(tc.pkgFlag, tc.pkgExplicit, tc.insideUniv, tc.isProject, tc.parentCtl); got != tc.want {
+			t.Errorf("%s: defaultOpenPkg(...) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

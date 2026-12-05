@@ -519,6 +519,13 @@ func streamConsole(r io.Reader, w io.Writer) error {
 	}
 }
 
+func defaultOpenPkg(pkgFlag string, pkgExplicit, insideUniv, isProject bool, parentCtl string) string {
+	if pkgFlag == "" && !pkgExplicit && !insideUniv && !isProject && parentCtl == "/ctl" {
+		return "alpine"
+	}
+	return pkgFlag
+}
+
 func waitNeedSpawn(readStatus func() ([]byte, error)) bool {
 	for i := 0; i < 50; i++ {
 		data, err := readStatus()
@@ -621,6 +628,7 @@ func cmdOpen(args []string) error {
 			parentCtl = prefix + "/ctl"
 		}
 	}
+	*pkgName = defaultOpenPkg(*pkgName, flagProvided(fs, "pkg"), inUniverse(), isProjectOpen, parentCtl)
 
 	openCmd := func() []string {
 		if isProjectOpen {
