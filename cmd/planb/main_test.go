@@ -73,3 +73,46 @@ func TestCmdPackPositionalDirBeforeFlags(t *testing.T) {
 		t.Fatalf("unexpected cmd: %#v", info.Manifest.Command)
 	}
 }
+
+func TestCmdPackEntrypointSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "pkgdb")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "ubuntu/usr/bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "ubuntu/usr/bin/neofetch"), []byte("#!/bin/sh\necho neo\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	proj := filepath.Join(tmp, "myapp2")
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--net", "host", proj}); err != nil {
+		t.Fatal(err)
+	}
+	// Host-dangling symlink pointing inside the Universe's /usr/bin/neofetch
+	entryLink := filepath.Join(proj, "app/neofetch")
+	if err := os.Symlink("/usr/bin/neofetch", entryLink); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(tmp, "stub")
+	if err := os.WriteFile(stub, []byte("STUB"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	outBin := filepath.Join(tmp, "neofetch-univ")
+
+	err := cmdPack([]string{entryLink, "-o", outBin, "--pkgdir", pkgDir, "--stub", stub, "--net", "none"})
+	if err != nil {
+		t.Fatalf("cmdPack entrypoint symlink failed: %v", err)
+	}
+
+	info, ok, err := pack.Inspect(outBin)
+	if err != nil || !ok {
+		t.Fatalf("pack.Inspect = (%v, %v), want true", ok, err)
+	}
+	if info.Manifest.Name != "myapp2" || info.Manifest.WorkDir != "/app" || info.Manifest.Net != "none" {
+		t.Fatalf("unexpected manifest: %+v", info.Manifest)
+	}
+	if len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/app/neofetch" {
+		t.Fatalf("Manifest.Command = %#v, want [/app/neofetch]", info.Manifest.Command)
+	}
+}

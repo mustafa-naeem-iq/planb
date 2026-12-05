@@ -95,7 +95,7 @@ Usage:
   planb pull  [--pkgdir /var/db/planb/pkg] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb pkg   [--pkgdir /var/db/planb/pkg]
   planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
-  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net none|host] [--stub <bin>] [--name <name>] [dir] [-- cmd...]
+  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net none|host] [--stub <bin>] [--name <name>] <dir-or-entrypoint> [-- cmd-or-args...]
   planb ls    [--srv /srv/planb] <path>
   planb cat   [--srv /srv/planb] <path>
   planb write [--srv /srv/planb] <path> <text...>
@@ -783,6 +783,20 @@ func splitPackArgs(args []string) ([]string, []string) {
 	return append(flagArgs, posArgs...), cmdTail
 }
 
+func findProjectRoot(startDir string) (projectConfig, bool) {
+	cur := filepath.Clean(startDir)
+	for {
+		if cfg, err := loadProjectConfig(cur); err == nil {
+			return cfg, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return projectConfig{}, false
+		}
+		cur = parent
+	}
+}
+
 func cmdPack(args []string) error {
 	parseArgs, cmdTail := splitPackArgs(args)
 
@@ -797,14 +811,18 @@ func cmdPack(args []string) error {
 		return err
 	}
 
-	var upperDir, workDir string
+	var upperDir, workDir, inferredCmd, defaultOut string
 	if fs.NArg() > 0 {
-		dir := fs.Arg(0)
-		absDir, err := filepath.Abs(dir)
+		targetArg := fs.Arg(0)
+		absArg, err := filepath.Abs(targetArg)
 		if err != nil {
 			return err
 		}
-		if cfg, err := loadProjectConfig(absDir); err == nil {
+		linfo, lerr := os.Lstat(absArg)
+		if lerr != nil {
+			return lerr
+		}
+		applyCfg := func(cfg projectConfig) {
 			upperDir = cfg.Dir
 			if !flagProvided(fs, "name") {
 				*name = cfg.Name
@@ -815,12 +833,29 @@ func cmdPack(args []string) error {
 			if !flagProvided(fs, "net") {
 				*netMode = cfg.Net
 			}
+		}
+
+		if !linfo.IsDir() {
+			cfg, ok := findProjectRoot(filepath.Dir(absArg))
+			if !ok {
+				return fmt.Errorf("no .planb project root found above %s", absArg)
+			}
+			rel, rerr := filepath.Rel(cfg.Dir, absArg)
+			if rerr != nil {
+				return rerr
+			}
+			inferredCmd = "/" + filepath.ToSlash(rel)
+			defaultOut = "./" + filepath.Base(absArg)
+			applyCfg(cfg)
+		} else if cfg, err := loadProjectConfig(absArg); err == nil {
+			applyCfg(cfg)
 		} else {
-			upperDir = absDir
+			upperDir = absArg
 			if !flagProvided(fs, "name") {
-				*name = filepath.Base(absDir)
+				*name = filepath.Base(absArg)
 			}
 		}
+
 		if info, err := os.Stat(filepath.Join(upperDir, "app")); err == nil && info.IsDir() {
 			workDir = "/app"
 		}
@@ -830,7 +865,7 @@ func cmdPack(args []string) error {
 		*name = *pkgName
 	}
 	if *name == "" {
-		return fmt.Errorf("usage: planb pack [-o out] [--pkg name] [--net none|host] [dir] [-- cmd...]")
+		return fmt.Errorf("usage: planb pack [-o out] [--pkg name] [--net none|host] <dir-or-entrypoint> [-- cmd-or-args...]")
 	}
 	if *netMode != "none" && *netMode != "host" {
 		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
@@ -865,10 +900,18 @@ func cmdPack(args []string) error {
 
 	out := *outPath
 	if out == "" {
-		out = "./" + *name
+		if defaultOut != "" {
+			out = defaultOut
+		} else {
+			out = "./" + *name
+		}
 	}
-	cmd := cmdTail
-	if len(cmd) == 0 {
+	var cmd []string
+	if inferredCmd != "" {
+		cmd = append([]string{inferredCmd}, cmdTail...)
+	} else if len(cmdTail) > 0 {
+		cmd = cmdTail
+	} else {
 		cmd = []string{"/bin/sh"}
 	}
 
