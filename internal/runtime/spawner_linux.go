@@ -366,7 +366,7 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, com
 			_ = os.Setenv("HOME", "/root")
 		}
 	}
-	if os.Getenv("TERM") == "" {
+	if term := os.Getenv("TERM"); term == "" || term == "unknown" || term == "dumb" {
 		_ = os.Setenv("TERM", "xterm-256color")
 	}
 
