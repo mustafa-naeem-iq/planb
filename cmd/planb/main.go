@@ -406,7 +406,7 @@ func loadProjectConfig(dir string) (projectConfig, error) {
 	cfg := projectConfig{
 		Name: filepath.Base(absDir),
 		Pkg:  "alpine",
-		Net:  "none",
+		Net:  "host",
 		Dir:  absDir,
 	}
 	for _, line := range strings.Split(string(data), "\n") {
@@ -429,7 +429,7 @@ func loadProjectConfig(dir string) (projectConfig, error) {
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	pkg := fs.String("pkg", "alpine", "base package name from store")
-	netMode := fs.String("net", "none", "default network mode (none or host)")
+	netMode := fs.String("net", "host", "default network mode (host or none)")
 	name := fs.String("name", "", "universe name (defaults to directory basename)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -537,7 +537,7 @@ func cmdOpen(args []string) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	pkgName := fs.String("pkg", "", "optional package name for new universe")
-	netMode := fs.String("net", "none", "network mode: none (isolated CLONE_NEWNET) or host")
+	netMode := fs.String("net", "host", "network mode: host (default) or none (air-gapped CLONE_NEWNET)")
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir (universe filesystem root)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -765,7 +765,7 @@ func cmdInitChild(args []string) error {
 	chdir := fs.String("chdir", "", "optional working directory inside child universe")
 	uniSock := fs.String("univ-srv", "", "scoped 9P2000 Unix socket mounted at /mnt/univ")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
-	netMode := fs.String("net", "none", "network namespace mode (none or host)")
+	netMode := fs.String("net", "host", "network namespace mode (host or none)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -826,14 +826,14 @@ func cmdPack(args []string) error {
 	outPath := fs.String("o", "", "output packed binary path")
 	pkgName := fs.String("pkg", "", "base package name from database")
 	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
-	netMode := fs.String("net", "none", "default network mode for packed binary (none or host)")
+	netMode := fs.String("net", "host", "default network mode for packed binary (host or none)")
 	stubPath := fs.String("stub", "", "planb stub binary path (defaults to current executable)")
 	name := fs.String("name", "", "packed universe name")
 	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
 
-	var upperDir, workDir, inferredCmd, defaultOut string
+	var upperDir, workDir, inferredCmd string
 	if fs.NArg() > 0 {
 		targetArg := fs.Arg(0)
 		absArg, err := filepath.Abs(targetArg)
@@ -867,7 +867,6 @@ func cmdPack(args []string) error {
 				return rerr
 			}
 			inferredCmd = "/" + filepath.ToSlash(rel)
-			defaultOut = defaultPackOutput(filepath.Base(absArg))
 			applyCfg(cfg)
 		} else if cfg, err := loadProjectConfig(absArg); err == nil {
 			applyCfg(cfg)
@@ -922,11 +921,7 @@ func cmdPack(args []string) error {
 
 	out := *outPath
 	if out == "" {
-		if defaultOut != "" {
-			out = defaultOut
-		} else {
-			out = defaultPackOutput(*name)
-		}
+		out = defaultPackOutput(*name)
 	}
 	var cmd []string
 	if inferredCmd != "" {

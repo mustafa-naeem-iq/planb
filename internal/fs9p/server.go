@@ -59,7 +59,7 @@ func (n *vnode) qid() Qid {
 func (n *vnode) readBytes() []byte {
 	switch n.kind {
 	case kindCtlFile:
-		return []byte("commands: spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=none|host] [cmd=<...>] | kill\n")
+		return []byte("commands: spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=host|none] [cmd=<...>] | kill\n")
 	case kindStatusFile:
 		return []byte(n.universe.Status())
 	case kindUsageFile:

@@ -474,7 +474,7 @@ func ParseStatusPID(status string) (int, error) {
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:
-//   - spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=none|host] [cmd=<exec args...>]
+//   - spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=host|none] [cmd=<exec args...>]
 //   - kill
 func (u *Universe) ExecCtl(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)

@@ -240,7 +240,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	netMode := spec.NetMode
 	if netMode == "" {
-		netMode = "none"
+		netMode = "host"
 	}
 
 	args := []string{"init-child", "--name", spec.Name, "--net", netMode}
@@ -374,7 +374,7 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, chdir
 		return fmt.Errorf("init-child: missing target command")
 	}
 	if netMode == "" {
-		netMode = "none"
+		netMode = "host"
 	}
 	if err := syscall.Sethostname([]byte(name)); err != nil {
 		return fmt.Errorf("init-child: sethostname: %w", err)

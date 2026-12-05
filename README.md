@@ -5,7 +5,7 @@ A daemonless, recursive runtime built in pure Go (`CGO_ENABLED=0`, zero external
 ## Architecture
 
 - **Control Plane (`9P2000`):** Every running **Universe** exposes a live `9P2000` control tree (`/cons`, `/ctl`, `/status`, `/usage`, `/sub/*`, `/srv/*`) mounted inside Universes at `/mnt/univ`.
-- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces (`CLONE_NEWNET` air-gapped by default with `--net host` opt-in), dropped Linux capabilities, `PR_SET_NO_NEW_PRIVS`, pure-Go `seccomp-bpf` (`arm64` & `amd64`), `cgroups v2` accounting, and hermetic `overlayfs` + `pivot_root`.
+- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces (`--net host` by default with opt-in air-gapped `CLONE_NEWNET` via `--net none`), dropped Linux capabilities, `PR_SET_NO_NEW_PRIVS`, pure-Go `seccomp-bpf` (`arm64` & `amd64`), `cgroups v2` accounting, and hermetic `overlayfs` + `pivot_root`.
 - **Package Database (`internal/pkg`):** Pulls OCI image layers directly over HTTPS (`planb pull`) into `/var/db/planb/pkg/<pkg>/` with no Docker daemon.
 - **Standalone Packing (`internal/pack`):** Bundles a Universe rootfs and entrypoint into a single self-booting executable (`PLANBPK1`).
 
@@ -34,8 +34,8 @@ sudo planb pull --as alpine alpine:latest
 # Serve root Universe on /srv/planb
 sudo planb serve --name root &
 
-# Open a networked Universe (--net host) or air-gapped sandbox (default --net none)
-sudo planb open --pkg alpine --net host uni1
+# Open a Universe (uses host net by default; pass --net none for air-gapped sandbox)
+sudo planb open --pkg alpine uni1
 
 # Inside uni1, spawn a child Universe inheriting uni1's rootfs
 planb open /bin/sh
@@ -45,15 +45,15 @@ planb open /bin/sh
 
 ```bash
 mkdir myapp && cd myapp
-sudo planb init --pkg alpine --net host
+sudo planb init --pkg alpine
 sudo planb open .
 ```
 
 ### Standalone Binaries (`planb pack` & `planb open <binary>`)
 
 ```bash
-# Pack a project / entrypoint into a standalone executable (defaults to ./<name>.univ)
-sudo planb pack ~/myapp/app/myapp --net none
+# Pack a project / entrypoint into a standalone executable (defaults to ./<universe>.univ)
+sudo planb pack ~/myapp/app/myapp
 
 # Run the packed entrypoint directly inside its isolated Universe
 sudo ./myapp.univ

@@ -159,9 +159,17 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Default init (--net omitted -> host) + entrypoint inside myapp2 packs as ./myapp2.univ
 	proj := filepath.Join(tmp, "myapp2")
-	if err := cmdInit([]string{"--pkg", "ubuntu", "--net", "host", proj}); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", proj}); err != nil {
 		t.Fatal(err)
+	}
+	cfg, err := loadProjectConfig(proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Net != "host" {
+		t.Fatalf("default init cfg.Net = %q, want host", cfg.Net)
 	}
 	entryLink := filepath.Join(proj, "app/neofetch")
 	if err := os.Symlink("/usr/bin/neofetch", entryLink); err != nil {
@@ -179,19 +187,23 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 	}
 	t.Chdir(workDir)
 
-	if err := cmdPack([]string{entryLink, "--pkgdir", pkgDir, "--stub", stub, "--net", "none"}); err != nil {
+	if err := cmdPack([]string{entryLink, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
 		t.Fatalf("cmdPack entrypoint without -o failed: %v", err)
 	}
-	entryOut := filepath.Join(workDir, "neofetch.univ")
-	if info, ok, err := pack.Inspect(entryOut); err != nil || !ok || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/app/neofetch" {
-		t.Fatalf("expected valid neofetch.univ at %s: ok=%v err=%v manifest=%+v", entryOut, ok, err, info.Manifest)
+	entryOut := filepath.Join(workDir, "myapp2.univ")
+	if info, ok, err := pack.Inspect(entryOut); err != nil || !ok || info.Manifest.Name != "myapp2" || info.Manifest.Net != "host" || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/app/neofetch" {
+		t.Fatalf("expected valid myapp2.univ at %s: ok=%v err=%v manifest=%+v", entryOut, ok, err, info.Manifest)
 	}
 
-	if err := cmdPack([]string{proj, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
+	proj2 := filepath.Join(tmp, "myapp")
+	if err := cmdInit([]string{"--pkg", "ubuntu", proj2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdPack([]string{proj2, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
 		t.Fatalf("cmdPack project dir without -o failed: %v", err)
 	}
-	projOut := filepath.Join(workDir, "myapp2.univ")
-	if info, ok, err := pack.Inspect(projOut); err != nil || !ok || info.Manifest.Name != "myapp2" {
-		t.Fatalf("expected valid myapp2.univ at %s: ok=%v err=%v manifest=%+v", projOut, ok, err, info.Manifest)
+	projOut := filepath.Join(workDir, "myapp.univ")
+	if info, ok, err := pack.Inspect(projOut); err != nil || !ok || info.Manifest.Name != "myapp" || info.Manifest.Net != "host" || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/bin/sh" {
+		t.Fatalf("expected valid myapp.univ at %s: ok=%v err=%v manifest=%+v", projOut, ok, err, info.Manifest)
 	}
 }
