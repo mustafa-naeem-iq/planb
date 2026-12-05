@@ -1,4 +1,4 @@
-package store
+package pkg
 
 import (
 	"archive/tar"
@@ -14,19 +14,19 @@ import (
 )
 
 var (
-	ErrPackageNotFound = errors.New("store: package not found")
-	ErrInvalidPackage  = errors.New("store: invalid package name")
-	ErrUnsafePath      = errors.New("store: unsafe archive path")
+	ErrPackageNotFound = errors.New("pkg: package not found")
+	ErrInvalidPackage  = errors.New("pkg: invalid package name")
+	ErrUnsafePath      = errors.New("pkg: unsafe archive path")
 )
 
-// Store manages unpacked hermetic rootfs directories under a single root path.
-type Store struct {
+// DB manages unpacked hermetic rootfs directories under a single package database root.
+type DB struct {
 	root string
 }
 
-func New(root string) (*Store, error) {
+func New(root string) (*DB, error) {
 	if root == "" {
-		return nil, fmt.Errorf("%w: empty store root", ErrInvalidPackage)
+		return nil, fmt.Errorf("%w: empty pkg database root", ErrInvalidPackage)
 	}
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -35,11 +35,11 @@ func New(root string) (*Store, error) {
 	if err := os.MkdirAll(abs, 0755); err != nil {
 		return nil, err
 	}
-	return &Store{root: abs}, nil
+	return &DB{root: abs}, nil
 }
 
-func (s *Store) Root() string {
-	return s.root
+func (db *DB) Root() string {
+	return db.root
 }
 
 func ValidatePackageName(name string) error {
@@ -49,12 +49,12 @@ func ValidatePackageName(name string) error {
 	return nil
 }
 
-// Path resolves and verifies that package `name` exists as a directory in the store.
-func (s *Store) Path(name string) (string, error) {
+// Path resolves and verifies that package `name` exists as a directory in the database.
+func (db *DB) Path(name string) (string, error) {
 	if err := ValidatePackageName(name); err != nil {
 		return "", err
 	}
-	p := filepath.Join(s.root, name)
+	p := filepath.Join(db.root, name)
 	info, err := os.Stat(p)
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("%w: %s", ErrPackageNotFound, name)
@@ -63,20 +63,20 @@ func (s *Store) Path(name string) (string, error) {
 }
 
 // TargetPath validates `name` and returns its destination directory path (whether or not it exists yet).
-func (s *Store) TargetPath(name string) (string, error) {
+func (db *DB) TargetPath(name string) (string, error) {
 	if err := ValidatePackageName(name); err != nil {
 		return "", err
 	}
-	return filepath.Join(s.root, name), nil
+	return filepath.Join(db.root, name), nil
 }
 
-func (s *Store) Exists(name string) bool {
-	_, err := s.Path(name)
+func (db *DB) Exists(name string) bool {
+	_, err := db.Path(name)
 	return err == nil
 }
 
-func (s *Store) List() ([]string, error) {
-	entries, err := os.ReadDir(s.root)
+func (db *DB) List() ([]string, error) {
+	entries, err := os.ReadDir(db.root)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ func (s *Store) List() ([]string, error) {
 func ExtractGzipLayer(destDir string, r io.Reader) error {
 	gr, err := gzip.NewReader(r)
 	if err != nil {
-		return fmt.Errorf("store: gzip open: %w", err)
+		return fmt.Errorf("pkg: gzip open: %w", err)
 	}
 	defer gr.Close()
 	return ExtractTarLayer(destDir, gr)
@@ -117,7 +117,7 @@ func ExtractTarLayer(destDir string, r io.Reader) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("store: tar read: %w", err)
+			return fmt.Errorf("pkg: tar read: %w", err)
 		}
 
 		rel, err := cleanArchiveRel(hdr.Name)

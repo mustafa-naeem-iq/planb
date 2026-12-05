@@ -23,8 +23,8 @@ func TestBuildEnterArgs(t *testing.T) {
 }
 
 func TestShortSockPath(t *testing.T) {
-	got := runtime.ShortSockPath("/var/lib/planb/work", 7)
-	want := filepath.FromSlash("/var/lib/planb/work/socks/u-7.sock")
+	got := runtime.ShortSockPath("/var/run/planb", 7)
+	want := filepath.FromSlash("/var/run/planb/srv/u-7.sock")
 	if got != want {
 		t.Fatalf("ShortSockPath = %q, want %q", got, want)
 	}

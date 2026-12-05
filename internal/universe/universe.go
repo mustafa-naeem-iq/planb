@@ -424,7 +424,7 @@ func (u *Universe) Status() string {
 	fmt.Fprintf(&sb, "path=%s\n", u.Path())
 	fmt.Fprintf(&sb, "state=%s\n", state)
 	fmt.Fprintf(&sb, "pid=%d\n", pid)
-	fmt.Fprintf(&sb, "universes=%d\n", childCount)
+	fmt.Fprintf(&sb, "sub=%d\n", childCount)
 	if rootFS != "" {
 		fmt.Fprintf(&sb, "rootfs=%s\n", rootFS)
 	}

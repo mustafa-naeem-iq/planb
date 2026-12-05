@@ -16,37 +16,37 @@ import (
 	"time"
 
 	"planb/internal/fs9p"
-	"planb/internal/store"
+	"planb/internal/pkg"
 	"planb/internal/universe"
 )
 
 // LinuxSpawner spawns Universes inside isolated Linux namespaces with accounting-only
 // cgroups v2, stacked overlayfs + pivot_root isolation, auto-injected /bin/planb,
-// a scoped /universe 9P2000 mount, and a live PTY console (/cons).
+// a scoped /mnt/u 9P2000 mount, and a live PTY console (/cons).
 type LinuxSpawner struct {
 	CgroupRoot   string
-	StoreDir     string
-	WorkDir      string
+	PkgDir       string
+	RunDir       string
 	Rootless     bool
 	sockSeq      atomic.Int64
 	mu           sync.Mutex
 	layersByPath map[string][]string
 }
 
-func NewLinuxSpawner(cgroupRoot, storeDir, workDir string, rootless bool) (*LinuxSpawner, error) {
+func NewLinuxSpawner(cgroupRoot, pkgDir, runDir string, rootless bool) (*LinuxSpawner, error) {
 	if cgroupRoot == "" {
 		cgroupRoot = "/sys/fs/cgroup/planb"
 	}
-	if storeDir == "" {
-		storeDir = "/var/lib/planb/store"
+	if pkgDir == "" {
+		pkgDir = "/var/db/planb/pkg"
 	}
-	if workDir == "" {
-		workDir = "/var/lib/planb/work"
+	if runDir == "" {
+		runDir = "/var/run/planb"
 	}
 	return &LinuxSpawner{
 		CgroupRoot:   cgroupRoot,
-		StoreDir:     storeDir,
-		WorkDir:      workDir,
+		PkgDir:       pkgDir,
+		RunDir:       runDir,
 		Rootless:     rootless,
 		layersByPath: make(map[string][]string),
 	}, nil
@@ -72,15 +72,16 @@ func (s *LinuxSpawner) deleteLayers(path string) {
 }
 
 type linuxProcess struct {
-	cmd         *exec.Cmd
-	spawner     *LinuxSpawner
-	cgroupRoot  string
-	cgroupPath  string
-	overlayBase string
-	uniListener net.Listener
-	uniSock     string
-	cons        *universe.ConsoleStream
-	waitOnce    sync.Once
+	cmd          *exec.Cmd
+	spawner      *LinuxSpawner
+	cgroupRoot   string
+	cgroupPath   string
+	overlayBase  string
+	extraWorkDir string
+	uniListener  net.Listener
+	uniSock      string
+	cons         *universe.ConsoleStream
+	waitOnce     sync.Once
 }
 
 func (p *linuxProcess) wait() {
@@ -122,7 +123,22 @@ func (p *linuxProcess) Kill() error {
 	}
 	CleanupCgroup(p.cgroupRoot, p.cgroupPath)
 	CleanupOverlay(p.overlayBase)
+	CleanupOverlay(p.extraWorkDir)
 	return err
+}
+
+func sameMount(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	ast, ok1 := ai.Sys().(*syscall.Stat_t)
+	bst, ok2 := bi.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && ast.Dev == bst.Dev
 }
 
 func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
@@ -132,11 +148,11 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	var lowers []string
 	if spec.Package != "" {
-		st, err := store.New(s.StoreDir)
+		db, err := pkg.New(s.PkgDir)
 		if err != nil {
 			return nil, err
 		}
-		pkgLower, err := st.Path(spec.Package)
+		pkgLower, err := db.Path(spec.Package)
 		if err != nil {
 			return nil, err
 		}
@@ -147,12 +163,20 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		}
 	}
 
-	var pkgLowerFlag, overlayBase string
+	var pkgLowerFlag, overlayBase, extraWorkDir string
 	if len(lowers) > 0 {
 		var upper string
-		overlayBase, upper, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
+		_ = os.MkdirAll(s.RunDir, 0755)
+		overlayBase, upper, _, _ = OverlayPaths(s.RunDir, spec.CgroupPath)
 		if spec.UpperDir != "" {
 			upper = spec.UpperDir
+			if !sameMount(spec.UpperDir, s.RunDir) {
+				wd, werr := os.MkdirTemp(filepath.Dir(spec.UpperDir), ".planb-work-")
+				if werr != nil {
+					return nil, fmt.Errorf("runtime: same-mount overlay workdir: %w", werr)
+				}
+				extraWorkDir = wd
+			}
 		}
 		pkgLowerFlag = FormatLowerDirs(lowers)
 		s.setLayers(spec.CgroupPath, StackLowerDirs(upper, lowers))
@@ -161,17 +185,19 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	var uniListener net.Listener
 	var uniSock string
 	if spec.Self != nil && (pkgLowerFlag != "" || spec.RootFS != "") {
-		socksDir := filepath.Join(s.WorkDir, "socks")
-		if err := os.MkdirAll(socksDir, 0755); err != nil {
+		srvDir := filepath.Join(s.RunDir, "srv")
+		if err := os.MkdirAll(srvDir, 0755); err != nil {
 			s.deleteLayers(spec.CgroupPath)
-			return nil, fmt.Errorf("runtime: mkdir socks: %w", err)
+			CleanupOverlay(extraWorkDir)
+			return nil, fmt.Errorf("runtime: mkdir srv: %w", err)
 		}
-		uniSock = ShortSockPath(s.WorkDir, s.sockSeq.Add(1))
+		uniSock = ShortSockPath(s.RunDir, s.sockSeq.Add(1))
 		_ = os.Remove(uniSock)
 		ln, err := net.Listen("unix", uniSock)
 		if err != nil {
 			s.deleteLayers(spec.CgroupPath)
-			return nil, fmt.Errorf("runtime: listen universe 9p socket: %w", err)
+			CleanupOverlay(extraWorkDir)
+			return nil, fmt.Errorf("runtime: listen /mnt/u 9p socket: %w", err)
 		}
 		uniListener = ln
 		srv := fs9p.NewServer(spec.Self)
@@ -192,6 +218,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 			_ = os.Remove(uniSock)
 		}
 		s.deleteLayers(spec.CgroupPath)
+		CleanupOverlay(extraWorkDir)
 		return nil, err
 	}
 
@@ -206,6 +233,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		}
 		s.deleteLayers(spec.CgroupPath)
 		CleanupOverlay(overlayBase)
+		CleanupOverlay(extraWorkDir)
 	}
 
 	netMode := spec.NetMode
@@ -223,8 +251,11 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	if spec.UpperDir != "" {
 		args = append(args, "--upper", spec.UpperDir)
 	}
+	if extraWorkDir != "" {
+		args = append(args, "--overlay-work", extraWorkDir)
+	}
 	if uniSock != "" {
-		args = append(args, "--universe-sock", uniSock)
+		args = append(args, "--u-srv", uniSock)
 	}
 	if selfBin, err := os.Executable(); err == nil && selfBin != "" {
 		if resolved, rerr := filepath.EvalSymlinks(selfBin); rerr == nil {
@@ -282,6 +313,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 			}
 			s.deleteLayers(spec.CgroupPath)
 			CleanupOverlay(overlayBase)
+			CleanupOverlay(extraWorkDir)
 			return nil, err
 		}
 		appliedCgroupRoot = s.CgroupRoot
@@ -289,14 +321,15 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	cons := universe.NewConsoleStream(master, nil)
 	proc := &linuxProcess{
-		cmd:         cmd,
-		spawner:     s,
-		cgroupRoot:  appliedCgroupRoot,
-		cgroupPath:  spec.CgroupPath,
-		overlayBase: overlayBase,
-		uniListener: uniListener,
-		uniSock:     uniSock,
-		cons:        cons,
+		cmd:          cmd,
+		spawner:      s,
+		cgroupRoot:   appliedCgroupRoot,
+		cgroupPath:   spec.CgroupPath,
+		overlayBase:  overlayBase,
+		extraWorkDir: extraWorkDir,
+		uniListener:  uniListener,
+		uniSock:      uniSock,
+		cons:         cons,
 	}
 
 	// Auto-cleanup Universe resources once its root process exits.
@@ -330,7 +363,7 @@ func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, uniSock, selfBin, netMode string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, uniSock, selfBin, netMode string, command []string) error {
 	goruntime.LockOSThread()
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
@@ -353,6 +386,9 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, uniSock, selfBin, 
 			upper = upperDir
 		}
 		work := filepath.Join(overlayBase, "work")
+		if overlayWork != "" {
+			work = overlayWork
+		}
 		merged := filepath.Join(overlayBase, "merged")
 		for _, d := range []string{upper, work, merged} {
 			if err := os.MkdirAll(d, 0755); err != nil {
@@ -374,12 +410,12 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, uniSock, selfBin, 
 			copyHostDNS(rootFS)
 		}
 		if uniSock != "" {
-			uniDir := filepath.Join(rootFS, "universe")
+			uniDir := filepath.Join(rootFS, "mnt", "u")
 			if err := os.MkdirAll(uniDir, 0755); err != nil {
-				return fmt.Errorf("init-child: mkdir /universe: %w", err)
+				return fmt.Errorf("init-child: mkdir /mnt/u: %w", err)
 			}
 			if err := syscall.Mount(uniSock, uniDir, "9p", 0, "trans=unix,version=9p2000,uname=planb"); err != nil {
-				return fmt.Errorf("init-child: mount /universe 9p: %w", err)
+				return fmt.Errorf("init-child: mount /mnt/u 9p: %w", err)
 			}
 		}
 		if err := pivotInto(rootFS); err != nil {

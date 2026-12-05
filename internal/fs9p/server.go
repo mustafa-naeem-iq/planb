@@ -21,7 +21,7 @@ const (
 	kindCtlFile
 	kindStatusFile
 	kindUsageFile
-	kindUniversesDir
+	kindSubDir
 	kindSrvDir
 	kindSrvFile
 )
@@ -40,7 +40,7 @@ func (n *vnode) isWritable() bool {
 
 func (n *vnode) isDir() bool {
 	switch n.kind {
-	case kindUniverseDir, kindUniversesDir, kindSrvDir:
+	case kindUniverseDir, kindSubDir, kindSrvDir:
 		return true
 	default:
 		return false
@@ -59,7 +59,7 @@ func (n *vnode) qid() Qid {
 func (n *vnode) readBytes() []byte {
 	switch n.kind {
 	case kindCtlFile:
-		return []byte("commands: spawn <name> [pkg=<name>] [rootfs=<path>] [cmd=<...>] | kill\n")
+		return []byte("commands: spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=none|host] [cmd=<...>] | kill\n")
 	case kindStatusFile:
 		return []byte(n.universe.Status())
 	case kindUsageFile:
@@ -130,10 +130,10 @@ func (n *vnode) children() []*vnode {
 			{kind: kindCtlFile, universe: n.universe, name: "ctl", parent: n},
 			{kind: kindSrvDir, universe: n.universe, name: "srv", parent: n},
 			{kind: kindStatusFile, universe: n.universe, name: "status", parent: n},
-			{kind: kindUniversesDir, universe: n.universe, name: "universes", parent: n},
+			{kind: kindSubDir, universe: n.universe, name: "sub", parent: n},
 			{kind: kindUsageFile, universe: n.universe, name: "usage", parent: n},
 		}
-	case kindUniversesDir:
+	case kindSubDir:
 		kids := n.universe.Children()
 		out := make([]*vnode, 0, len(kids))
 		for _, c := range kids {

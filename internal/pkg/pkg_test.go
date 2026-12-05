@@ -1,4 +1,4 @@
-package store_test
+package pkg_test
 
 import (
 	"archive/tar"
@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"planb/internal/store"
+	"planb/internal/pkg"
 )
 
 type tarEntry struct {
@@ -66,13 +66,13 @@ func makeGzipTar(t *testing.T, entries []tarEntry) []byte {
 	return buf.Bytes()
 }
 
-func TestStoreExtractLayerAndWhiteouts(t *testing.T) {
-	st, err := store.New(t.TempDir())
+func TestPkgExtractLayerAndWhiteouts(t *testing.T) {
+	db, err := pkg.New(t.TempDir())
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("pkg.New: %v", err)
 	}
 
-	dest := filepath.Join(st.Root(), "demo")
+	dest := filepath.Join(db.Root(), "demo")
 	layer1 := makeGzipTar(t, []tarEntry{
 		{name: "usr", typeflag: tar.TypeDir},
 		{name: "usr/bin", typeflag: tar.TypeDir},
@@ -85,7 +85,7 @@ func TestStoreExtractLayerAndWhiteouts(t *testing.T) {
 		{name: "dir", typeflag: tar.TypeDir},
 		{name: "dir/a.txt", typeflag: tar.TypeReg, body: "a"},
 	})
-	if err := store.ExtractGzipLayer(dest, bytes.NewReader(layer1)); err != nil {
+	if err := pkg.ExtractGzipLayer(dest, bytes.NewReader(layer1)); err != nil {
 		t.Fatalf("ExtractGzipLayer(layer1): %v", err)
 	}
 
@@ -94,7 +94,7 @@ func TestStoreExtractLayerAndWhiteouts(t *testing.T) {
 		{name: "dir/.wh..wh..opq", typeflag: tar.TypeReg},
 		{name: "dir/b.txt", typeflag: tar.TypeReg, body: "b"},
 	})
-	if err := store.ExtractGzipLayer(dest, bytes.NewReader(layer2)); err != nil {
+	if err := pkg.ExtractGzipLayer(dest, bytes.NewReader(layer2)); err != nil {
 		t.Fatalf("ExtractGzipLayer(layer2): %v", err)
 	}
 
@@ -119,7 +119,7 @@ func TestStoreExtractLayerAndWhiteouts(t *testing.T) {
 	badLayer := makeGzipTar(t, []tarEntry{
 		{name: "../../evil", typeflag: tar.TypeReg, body: "pwn"},
 	})
-	if err := store.ExtractGzipLayer(dest, bytes.NewReader(badLayer)); err == nil {
+	if err := pkg.ExtractGzipLayer(dest, bytes.NewReader(badLayer)); err == nil {
 		t.Fatalf("expected path traversal error")
 	}
 }
@@ -137,7 +137,7 @@ func TestParseRef(t *testing.T) {
 		{"myuser/myapp:dev", "registry-1.docker.io", "myuser/myapp", "dev"},
 	}
 	for _, tc := range cases {
-		reg, repo, tag := store.ParseRef(tc.ref)
+		reg, repo, tag := pkg.ParseRef(tc.ref)
 		if reg != tc.registry || repo != tc.repo || tag != tc.tag {
 			t.Errorf("ParseRef(%q) = (%q, %q, %q), want (%q, %q, %q)",
 				tc.ref, reg, repo, tag, tc.registry, tc.repo, tc.tag)
@@ -214,19 +214,19 @@ func TestPullOCIMockRegistry(t *testing.T) {
 	srvURL = srv.URL
 
 	host := strings.TrimPrefix(srv.URL, "http://")
-	st, err := store.New(t.TempDir())
+	db, err := pkg.New(t.TempDir())
 	if err != nil {
-		t.Fatalf("store.New: %v", err)
+		t.Fatalf("pkg.New: %v", err)
 	}
 
-	dest := filepath.Join(st.Root(), "demo")
-	if err := store.PullOCI(context.Background(), srv.Client(), host+"/library/demo:latest", "arm64", dest); err != nil {
+	dest := filepath.Join(db.Root(), "demo")
+	if err := pkg.PullOCI(context.Background(), srv.Client(), host+"/library/demo:latest", "arm64", dest); err != nil {
 		t.Fatalf("PullOCI failed: %v", err)
 	}
 
-	pkgs, err := st.List()
+	pkgs, err := db.List()
 	if err != nil || len(pkgs) != 1 || pkgs[0] != "demo" {
-		t.Fatalf("st.List() = %v (%v), want [demo]", pkgs, err)
+		t.Fatalf("db.List() = %v (%v), want [demo]", pkgs, err)
 	}
 	got, err := os.ReadFile(filepath.Join(dest, "usr/local/bin/py-mock"))
 	if err != nil || string(got) != "ok\n" {
@@ -257,8 +257,8 @@ func TestPullOCIMockRegistry(t *testing.T) {
 	}))
 	defer badSrv.Close()
 	badHost := strings.TrimPrefix(badSrv.URL, "http://")
-	badDest := filepath.Join(st.Root(), "bad")
-	if err := store.PullOCI(context.Background(), badSrv.Client(), badHost+"/library/bad:latest", "arm64", badDest); err == nil {
+	badDest := filepath.Join(db.Root(), "bad")
+	if err := pkg.PullOCI(context.Background(), badSrv.Client(), badHost+"/library/bad:latest", "arm64", badDest); err == nil {
 		t.Fatalf("expected digest mismatch error")
 	}
 	if _, err := os.Stat(badDest); !os.IsNotExist(err) {

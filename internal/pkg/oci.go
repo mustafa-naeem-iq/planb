@@ -1,4 +1,4 @@
-package store
+package pkg
 
 import (
 	"context"
@@ -40,7 +40,7 @@ func ParseRef(ref string) (registry, repo, tag string) {
 	return defaultRegistry, r, tag
 }
 
-// DefaultPackageName derives a clean store package name from an image reference
+// DefaultPackageName derives a clean package name from an image reference
 // (e.g. "python:3.12-alpine" -> "python").
 func DefaultPackageName(ref string) string {
 	_, repo, _ := ParseRef(ref)
@@ -103,7 +103,7 @@ func PullOCI(ctx context.Context, client *http.Client, ref, targetArch, destDir 
 	if len(manifest.Manifests) > 0 && len(manifest.Layers) == 0 {
 		chosen := pickPlatformManifest(manifest.Manifests, targetArch)
 		if chosen == "" {
-			return fmt.Errorf("store: no linux/%s manifest found for %q", targetArch, ref)
+			return fmt.Errorf("pkg: no linux/%s manifest found for %q", targetArch, ref)
 		}
 		manifest, err = rc.fetchManifest(ctx, chosen)
 		if err != nil {
@@ -112,7 +112,7 @@ func PullOCI(ctx context.Context, client *http.Client, ref, targetArch, destDir 
 	}
 
 	if len(manifest.Layers) == 0 {
-		return fmt.Errorf("store: manifest for %q contains zero layers", ref)
+		return fmt.Errorf("pkg: manifest for %q contains zero layers", ref)
 	}
 
 	absDest, err := filepath.Abs(destDir)
@@ -212,12 +212,12 @@ func (c *ociClient) doAuthRequest(ctx context.Context, rawURL string, accept str
 
 func (c *ociClient) fetchBearerToken(ctx context.Context, header string) (string, error) {
 	if !strings.HasPrefix(header, "Bearer ") {
-		return "", fmt.Errorf("store: unsupported auth challenge %q", header)
+		return "", fmt.Errorf("pkg: unsupported auth challenge %q", header)
 	}
 	params := parseAuthParams(strings.TrimPrefix(header, "Bearer "))
 	realm := params["realm"]
 	if realm == "" {
-		return "", fmt.Errorf("store: missing realm in auth challenge %q", header)
+		return "", fmt.Errorf("pkg: missing realm in auth challenge %q", header)
 	}
 	u, err := url.Parse(realm)
 	if err != nil {
@@ -242,7 +242,7 @@ func (c *ociClient) fetchBearerToken(ctx context.Context, header string) (string
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("store: token request failed with HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("pkg: token request failed with HTTP %d", resp.StatusCode)
 	}
 
 	var body struct {
@@ -258,7 +258,7 @@ func (c *ociClient) fetchBearerToken(ctx context.Context, header string) (string
 	if body.AccessToken != "" {
 		return body.AccessToken, nil
 	}
-	return "", fmt.Errorf("store: empty bearer token in registry response")
+	return "", fmt.Errorf("pkg: empty bearer token in registry response")
 }
 
 func parseAuthParams(s string) map[string]string {
@@ -284,7 +284,7 @@ func (c *ociClient) fetchManifest(ctx context.Context, reference string) (ociMan
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return ociManifest{}, fmt.Errorf("store: manifest %s HTTP %d: %s", reference, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return ociManifest{}, fmt.Errorf("pkg: manifest %s HTTP %d: %s", reference, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	var m ociManifest
 	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
@@ -295,7 +295,7 @@ func (c *ociClient) fetchManifest(ctx context.Context, reference string) (ociMan
 
 func (c *ociClient) downloadAndExtractLayer(ctx context.Context, desc ociDescriptor, destDir string) error {
 	if strings.Contains(desc.MediaType, "zstd") {
-		return fmt.Errorf("store: unsupported layer compression %q", desc.MediaType)
+		return fmt.Errorf("pkg: unsupported layer compression %q", desc.MediaType)
 	}
 	u := fmt.Sprintf("%s/v2/%s/blobs/%s", c.baseURL, c.repo, desc.Digest)
 	resp, err := c.doAuthRequest(ctx, u, "")
@@ -304,7 +304,7 @@ func (c *ociClient) downloadAndExtractLayer(ctx context.Context, desc ociDescrip
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("store: blob %s HTTP %d", desc.Digest, resp.StatusCode)
+		return fmt.Errorf("pkg: blob %s HTTP %d", desc.Digest, resp.StatusCode)
 	}
 
 	h := sha256.New()
@@ -325,7 +325,7 @@ func (c *ociClient) downloadAndExtractLayer(ctx context.Context, desc ociDescrip
 	if strings.HasPrefix(desc.Digest, "sha256:") {
 		got := "sha256:" + hex.EncodeToString(h.Sum(nil))
 		if got != desc.Digest {
-			return fmt.Errorf("store: digest mismatch: got %s, want %s", got, desc.Digest)
+			return fmt.Errorf("pkg: digest mismatch: got %s, want %s", got, desc.Digest)
 		}
 	}
 	return nil

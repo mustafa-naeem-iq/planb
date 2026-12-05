@@ -36,7 +36,7 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRoot failed: %v", err)
 	}
-	if err := root.RegisterService("9p", "unix:///tmp/planb.sock"); err != nil {
+	if err := root.RegisterService("9p", "unix:///srv/planb"); err != nil {
 		t.Fatalf("RegisterService failed: %v", err)
 	}
 
@@ -62,7 +62,7 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 	for _, e := range entries {
 		gotNames[e.Name] = true
 	}
-	for _, want := range []string{"ctl", "status", "usage", "universes", "srv"} {
+	for _, want := range []string{"ctl", "status", "usage", "sub", "srv"} {
 		if !gotNames[want] {
 			t.Fatalf("missing root entry %q in %+v", want, entries)
 		}
@@ -73,7 +73,7 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(/srv/9p) failed: %v", err)
 	}
-	if strings.TrimSpace(string(srvData)) != "unix:///tmp/planb.sock" {
+	if strings.TrimSpace(string(srvData)) != "unix:///srv/planb" {
 		t.Fatalf("unexpected /srv/9p content: %q", string(srvData))
 	}
 
@@ -82,13 +82,13 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 		t.Fatalf("WriteFile(/ctl) spawn rails failed: %v", err)
 	}
 
-	// 4. Spawn python INSIDE rails over 9P2000 /universes/rails/ctl (recursive!)
-	if err := client.WriteFile("/universes/rails/ctl", []byte("spawn python cmd=/usr/bin/python3 app.py\n")); err != nil {
-		t.Fatalf("WriteFile(/universes/rails/ctl) spawn python failed: %v", err)
+	// 4. Spawn python INSIDE rails over 9P2000 /sub/rails/ctl (recursive!)
+	if err := client.WriteFile("/sub/rails/ctl", []byte("spawn python cmd=/usr/bin/python3 app.py\n")); err != nil {
+		t.Fatalf("WriteFile(/sub/rails/ctl) spawn python failed: %v", err)
 	}
 
 	// 5. Inspect deeply nested python status over 9P2000
-	pyStatus, err := client.ReadFile("/universes/rails/universes/python/status")
+	pyStatus, err := client.ReadFile("/sub/rails/sub/python/status")
 	if err != nil {
 		t.Fatalf("ReadFile(python/status) failed: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 	}
 
 	// 6. Inspect dynamic usage over 9P2000
-	railsUsage, err := client.ReadFile("/universes/rails/usage")
+	railsUsage, err := client.ReadFile("/sub/rails/usage")
 	if err != nil {
 		t.Fatalf("ReadFile(rails/usage) failed: %v", err)
 	}
@@ -105,16 +105,16 @@ func TestNinePRecursiveUniverseControlTree(t *testing.T) {
 		t.Fatalf("unexpected rails usage:\n%s", string(railsUsage))
 	}
 
-	// 7. Kill rails over 9P2000 -> cascades to python & cleans /universes
-	if err := client.WriteFile("/universes/rails/ctl", []byte("kill\n")); err != nil {
+	// 7. Kill rails over 9P2000 -> cascades to python & cleans /sub
+	if err := client.WriteFile("/sub/rails/ctl", []byte("kill\n")); err != nil {
 		t.Fatalf("WriteFile(rails/ctl kill) failed: %v", err)
 	}
-	children, err := client.List("/universes")
+	children, err := client.List("/sub")
 	if err != nil {
-		t.Fatalf("List(/universes) failed: %v", err)
+		t.Fatalf("List(/sub) failed: %v", err)
 	}
 	if len(children) != 0 {
-		t.Fatalf("expected 0 universes after kill, got %d", len(children))
+		t.Fatalf("expected 0 sub-universes after kill, got %d", len(children))
 	}
 }
 
@@ -193,7 +193,7 @@ func TestNinePConsoleStreaming(t *testing.T) {
 
 	srv := fs9p.NewServer(root)
 
-	// Connection 1: blocking reader on /universes/app/cons
+	// Connection 1: blocking reader on /sub/app/cons
 	s1, c1 := net.Pipe()
 	defer s1.Close()
 	defer c1.Close()
@@ -205,7 +205,7 @@ func TestNinePConsoleStreaming(t *testing.T) {
 	}
 	defer readCli.Close()
 
-	// Connection 2: writer on /universes/app/cons + control calls
+	// Connection 2: writer on /sub/app/cons + control calls
 	s2, c2 := net.Pipe()
 	defer s2.Close()
 	defer c2.Close()
@@ -217,20 +217,20 @@ func TestNinePConsoleStreaming(t *testing.T) {
 	}
 	defer writeCli.Close()
 
-	streamR, err := readCli.OpenStream("/universes/app/cons", fs9p.OREAD)
+	streamR, err := readCli.OpenStream("/sub/app/cons", fs9p.OREAD)
 	if err != nil {
 		t.Fatalf("OpenStream OREAD: %v", err)
 	}
 	defer streamR.Close()
 
-	streamW, err := writeCli.OpenStream("/universes/app/cons", fs9p.OWRITE)
+	streamW, err := writeCli.OpenStream("/sub/app/cons", fs9p.OWRITE)
 	if err != nil {
 		t.Fatalf("OpenStream OWRITE: %v", err)
 	}
 	defer streamW.Close()
 
 	// Verify /cons appears in directory listing
-	entries, err := writeCli.List("/universes/app")
+	entries, err := writeCli.List("/sub/app")
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -241,10 +241,10 @@ func TestNinePConsoleStreaming(t *testing.T) {
 		}
 	}
 	if !foundCons {
-		t.Fatalf("expected 'cons' in /universes/app listing")
+		t.Fatalf("expected 'cons' in /sub/app listing")
 	}
 
-	// Start concurrent reader draining /universes/app/cons
+	// Start concurrent reader draining /sub/app/cons
 	gotOut := make(chan string, 1)
 	go func() {
 		var buf bytes.Buffer

@@ -17,9 +17,16 @@ import (
 	"time"
 
 	"planb/internal/fs9p"
+	"planb/internal/pkg"
 	"planb/internal/runtime"
-	"planb/internal/store"
 	"planb/internal/universe"
+)
+
+const (
+	defaultSrvPath = "/srv/planb"
+	defaultPkgDir  = "/var/db/planb/pkg"
+	defaultRunDir  = "/var/run/planb"
+	defaultUniMnt  = "/mnt/u"
 )
 
 func main() {
@@ -34,8 +41,8 @@ func main() {
 		err = cmdServe(os.Args[2:])
 	case "pull":
 		err = cmdPull(os.Args[2:])
-	case "store":
-		err = cmdStore(os.Args[2:])
+	case "pkg":
+		err = cmdPkg(os.Args[2:])
 	case "ls":
 		err = cmdLS(os.Args[2:])
 	case "cat":
@@ -65,24 +72,24 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `PlanB — Recursive Plan 9 / 9P2000 Universe Runtime
 
 Usage:
-  planb serve [--name root] [--sock /tmp/planb.sock] [--store /var/lib/planb/store] [--work /var/lib/planb/work] [--dry-run] [--rootless]
-  planb pull  [--store /var/lib/planb/store] [--as <name>] [--arch <arm64|amd64>] <image-ref>
-  planb store [--store /var/lib/planb/store]
+  planb serve [--name root] [--srv /srv/planb] [--pkgdir /var/db/planb/pkg] [--run /var/run/planb] [--dry-run] [--rootless]
+  planb pull  [--pkgdir /var/db/planb/pkg] [--as <name>] [--arch <arm64|amd64>] <image-ref>
+  planb pkg   [--pkgdir /var/db/planb/pkg]
   planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
-  planb ls    [--sock /tmp/planb.sock] <path>
-  planb cat   [--sock /tmp/planb.sock] <path>
-  planb write [--sock /tmp/planb.sock] <path> <text...>
-  planb open  [--sock /tmp/planb.sock] [--pkg <name>] [--net none|host] [--upper <dir>] <universe-or-dir-or-bin> [-- cmd...]
-  planb enter [--sock /tmp/planb.sock] <universe-path> [cmd...]`)
+  planb ls    [--srv /srv/planb] <path>
+  planb cat   [--srv /srv/planb] <path>
+  planb write [--srv /srv/planb] <path> <text...>
+  planb open  [--srv /srv/planb] [--pkg <name>] [--net none|host] [--upper <dir>] <universe-or-dir-or-bin> [-- cmd...]
+  planb enter [--srv /srv/planb] <universe-path> [cmd...]`)
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	name := fs.String("name", "root", "root universe name")
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup/planb", "Linux cgroups v2 root directory")
-	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
-	workDir := fs.String("work", "/var/lib/planb/work", "per-universe overlayfs scratch directory")
+	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
+	runDir := fs.String("run", defaultRunDir, "per-universe ephemeral runtime directory")
 	dryRun := fs.Bool("dry-run", false, "simulate child processes in memory (for macOS/local testing)")
 	rootless := fs.Bool("rootless", false, "enable Linux user namespaces (CLONE_NEWUSER)")
 	if err := fs.Parse(args); err != nil {
@@ -94,7 +101,7 @@ func cmdServe(args []string) error {
 	if *dryRun {
 		spawner = runtime.NewDryRunSpawner()
 	} else {
-		spawner, err = runtime.NewLinuxSpawner(*cgroupRoot, *storeDir, *workDir, *rootless)
+		spawner, err = runtime.NewLinuxSpawner(*cgroupRoot, *pkgDir, *runDir, *rootless)
 		if err != nil {
 			return err
 		}
@@ -104,16 +111,19 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	_ = root.RegisterService("9p", "unix://"+*sock)
+	_ = root.RegisterService("9p", "unix://"+*srvPath)
 
-	_ = os.Remove(*sock)
-	ln, err := net.Listen("unix", *sock)
+	if err := os.MkdirAll(filepath.Dir(*srvPath), 0755); err != nil {
+		return err
+	}
+	_ = os.Remove(*srvPath)
+	ln, err := net.Listen("unix", *srvPath)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(*sock)
+		_ = os.Remove(*srvPath)
 		_ = root.Kill()
 	}()
 
@@ -124,7 +134,7 @@ func cmdServe(args []string) error {
 		_ = ln.Close()
 	}()
 
-	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q on %s\n", *name, *sock)
+	fmt.Fprintf(os.Stderr, "planb: serving 9P2000 root universe %q on %s\n", *name, *srvPath)
 
 	srv := fs9p.NewServer(root)
 	err = srv.Serve(ln)
@@ -136,26 +146,26 @@ func cmdServe(args []string) error {
 
 func cmdPull(args []string) error {
 	fs := flag.NewFlagSet("pull", flag.ContinueOnError)
-	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
-	pkgName := fs.String("as", "", "package name in store (defaults to image name)")
+	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
+	pkgName := fs.String("as", "", "package name in database (defaults to image name)")
 	arch := fs.String("arch", goruntime.GOARCH, "target Linux architecture (arm64, amd64)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: planb pull [--store dir] [--as name] [--arch arch] <image-ref>")
+		return fmt.Errorf("usage: planb pull [--pkgdir dir] [--as name] [--arch arch] <image-ref>")
 	}
 	ref := fs.Arg(0)
 	name := *pkgName
 	if name == "" {
-		name = store.DefaultPackageName(ref)
+		name = pkg.DefaultPackageName(ref)
 	}
 
-	st, err := store.New(*storeDir)
+	db, err := pkg.New(*pkgDir)
 	if err != nil {
 		return err
 	}
-	dest, err := st.TargetPath(name)
+	dest, err := db.TargetPath(name)
 	if err != nil {
 		return err
 	}
@@ -164,25 +174,25 @@ func cmdPull(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	client := &http.Client{Timeout: 2 * time.Minute}
-	if err := store.PullOCI(ctx, client, ref, *arch, dest); err != nil {
+	client := &http.Client{Timeout: 2*time.Minute}
+	if err := pkg.PullOCI(ctx, client, ref, *arch, dest); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "planb: installed package %q at %s\n", name, dest)
 	return nil
 }
 
-func cmdStore(args []string) error {
-	fs := flag.NewFlagSet("store", flag.ContinueOnError)
-	storeDir := fs.String("store", "/var/lib/planb/store", "hermetic package store directory")
+func cmdPkg(args []string) error {
+	fs := flag.NewFlagSet("pkg", flag.ContinueOnError)
+	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, err := store.New(*storeDir)
+	db, err := pkg.New(*pkgDir)
 	if err != nil {
 		return err
 	}
-	pkgs, err := st.List()
+	pkgs, err := db.List()
 	if err != nil {
 		return err
 	}
@@ -192,8 +202,8 @@ func cmdStore(args []string) error {
 	return nil
 }
 
-func dialClient(sock string) (*fs9p.Client, error) {
-	conn, err := net.Dial("unix", sock)
+func dialClient(srvPath string) (*fs9p.Client, error) {
+	conn, err := net.Dial("unix", srvPath)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +211,7 @@ func dialClient(sock string) (*fs9p.Client, error) {
 }
 
 func inUniverse() bool {
-	_, err := os.Stat("/universe/ctl")
+	_, err := os.Stat(filepath.Join(defaultUniMnt, "ctl"))
 	return err == nil
 }
 
@@ -218,14 +228,14 @@ func flagProvided(fs *flag.FlagSet, name string) bool {
 func universeLocalPath(p string) string {
 	clean := strings.TrimLeft(p, "/")
 	if clean == "" {
-		return "/universe"
+		return defaultUniMnt
 	}
-	return filepath.Join("/universe", filepath.FromSlash(clean))
+	return filepath.Join(defaultUniMnt, filepath.FromSlash(clean))
 }
 
 func cmdLS(args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -233,7 +243,7 @@ func cmdLS(args []string) error {
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
 	}
-	if !flagProvided(fs, "sock") && inUniverse() {
+	if !flagProvided(fs, "srv") && inUniverse() {
 		entries, err := os.ReadDir(universeLocalPath(target))
 		if err != nil {
 			return err
@@ -252,7 +262,7 @@ func cmdLS(args []string) error {
 		return nil
 	}
 
-	cli, err := dialClient(*sock)
+	cli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
@@ -274,14 +284,14 @@ func cmdLS(args []string) error {
 
 func cmdCat(args []string) error {
 	fs := flag.NewFlagSet("cat", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: planb cat [--sock path] <path>")
+		return fmt.Errorf("usage: planb cat [--srv path] <path>")
 	}
-	if !flagProvided(fs, "sock") && inUniverse() {
+	if !flagProvided(fs, "srv") && inUniverse() {
 		data, err := os.ReadFile(universeLocalPath(fs.Arg(0)))
 		if err != nil {
 			return err
@@ -290,7 +300,7 @@ func cmdCat(args []string) error {
 		return err
 	}
 
-	cli, err := dialClient(*sock)
+	cli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
@@ -306,19 +316,19 @@ func cmdCat(args []string) error {
 
 func cmdWrite(args []string) error {
 	fs := flag.NewFlagSet("write", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 2 {
-		return fmt.Errorf("usage: planb write [--sock path] <path> <text...>")
+		return fmt.Errorf("usage: planb write [--srv path] <path> <text...>")
 	}
 	payload := strings.Join(fs.Args()[1:], " ") + "\n"
-	if !flagProvided(fs, "sock") && inUniverse() {
+	if !flagProvided(fs, "srv") && inUniverse() {
 		return os.WriteFile(universeLocalPath(fs.Arg(0)), []byte(payload), 0666)
 	}
 
-	cli, err := dialClient(*sock)
+	cli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
@@ -471,7 +481,7 @@ func streamConsole(r io.Reader, w io.Writer) error {
 	}()
 
 	// Use explicit Read/Write instead of io.Copy(os.Stdout, r) so Go on Linux does not
-	// invoke splice/copy_file_range against a 0-length v9fs stream file (/universe/*/cons).
+	// invoke splice/copy_file_range against a 0-length v9fs stream file (/mnt/u/*/cons).
 	buf := make([]byte, 4096)
 	for {
 		n, rerr := r.Read(buf)
@@ -505,8 +515,8 @@ func waitNeedSpawn(readStatus func() ([]byte, error)) bool {
 
 func cmdOpen(args []string) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
-	pkg := fs.String("pkg", "", "optional store package name for new universe")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
+	pkgName := fs.String("pkg", "", "optional package name for new universe")
 	netMode := fs.String("net", "none", "network mode: none (isolated CLONE_NEWNET) or host")
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir (universe filesystem root)")
 	if err := fs.Parse(args); err != nil {
@@ -524,7 +534,7 @@ func cmdOpen(args []string) error {
 			}
 		}
 		if rawTarget == "" {
-			return fmt.Errorf("usage: planb open [--sock path] [--pkg name] [--net none|host] [--upper dir] <universe-or-dir-or-bin> [-- cmd...]")
+			return fmt.Errorf("usage: planb open [--srv path] [--pkg name] [--net none|host] [--upper dir] <universe-or-dir-or-bin> [-- cmd...]")
 		}
 	} else {
 		rawTarget = fs.Arg(0)
@@ -536,7 +546,7 @@ func cmdOpen(args []string) error {
 			rawTarget = cfg.Name
 			isProjectOpen = true
 			if !flagProvided(fs, "pkg") {
-				*pkg = cfg.Pkg
+				*pkgName = cfg.Pkg
 			}
 			if !flagProvided(fs, "net") {
 				*netMode = cfg.Net
@@ -565,13 +575,13 @@ func cmdOpen(args []string) error {
 
 	target := rawTarget
 	if !strings.HasPrefix(target, "/") {
-		target = "/universes/" + target
+		target = "/sub/" + target
 	}
 	idx := strings.LastIndex(target, "/")
 	shortName := target[idx+1:]
 	parentCtl := "/ctl"
 	if idx > 0 {
-		prefix := strings.TrimSuffix(target[:idx], "/universes")
+		prefix := strings.TrimSuffix(target[:idx], "/sub")
 		if prefix != "" {
 			parentCtl = prefix + "/ctl"
 		}
@@ -591,13 +601,13 @@ func cmdOpen(args []string) error {
 		return resolveOpenCommand(shortName, extra)
 	}
 
-	// Inside a Universe: interact directly via mounted /universe/9p tree!
-	if !flagProvided(fs, "sock") && inUniverse() {
+	// Inside a Universe: interact directly via mounted /mnt/u 9P tree!
+	if !flagProvided(fs, "srv") && inUniverse() {
 		localDir := universeLocalPath(target)
 		statusPath := filepath.Join(localDir, "status")
 		if waitNeedSpawn(func() ([]byte, error) { return os.ReadFile(statusPath) }) {
 			cmd := openCmd()
-			line := buildSpawnLine(shortName, *pkg, *netMode, *upperDir, cmd)
+			line := buildSpawnLine(shortName, *pkgName, *netMode, *upperDir, cmd)
 			if err := os.WriteFile(universeLocalPath(parentCtl), []byte(line), 0666); err != nil {
 				return err
 			}
@@ -627,13 +637,13 @@ func cmdOpen(args []string) error {
 	}
 
 	// Host OS1 mode: talk over 9P2000 Unix socket.
-	ctrlCli, err := dialClient(*sock)
+	ctrlCli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
 	if waitNeedSpawn(func() ([]byte, error) { return ctrlCli.ReadFile(target + "/status") }) {
 		cmd := openCmd()
-		line := buildSpawnLine(shortName, *pkg, *netMode, *upperDir, cmd)
+		line := buildSpawnLine(shortName, *pkgName, *netMode, *upperDir, cmd)
 		if werr := ctrlCli.WriteFile(parentCtl, []byte(line)); werr != nil {
 			_ = ctrlCli.Close()
 			return werr
@@ -641,13 +651,13 @@ func cmdOpen(args []string) error {
 	}
 	_ = ctrlCli.Close()
 
-	rCli, err := dialClient(*sock)
+	rCli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
 	defer rCli.Close()
 
-	wCli, err := dialClient(*sock)
+	wCli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
@@ -670,12 +680,12 @@ func cmdOpen(args []string) error {
 
 func cmdEnter(args []string) error {
 	fs := flag.NewFlagSet("enter", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
+	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: planb enter [--sock path] <universe-path> [cmd...]")
+		return fmt.Errorf("usage: planb enter [--srv path] <universe-path> [cmd...]")
 	}
 
 	target := strings.TrimRight(fs.Arg(0), "/")
@@ -687,7 +697,7 @@ func cmdEnter(args []string) error {
 		statusPath = "/status"
 	}
 
-	cli, err := dialClient(*sock)
+	cli, err := dialClient(*srvPath)
 	if err != nil {
 		return err
 	}
@@ -713,14 +723,15 @@ func cmdInitChild(args []string) error {
 	fs := flag.NewFlagSet("init-child", flag.ContinueOnError)
 	name := fs.String("name", "universe", "child universe hostname")
 	rootFS := fs.String("rootfs", "", "optional rootfs directory for pivot_root")
-	pkgLower := fs.String("pkg-lower", "", "read-only package store rootfs for overlayfs")
+	pkgLower := fs.String("pkg-lower", "", "read-only package database rootfs for overlayfs")
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir")
-	uniSock := fs.String("universe-sock", "", "scoped 9P2000 Unix socket mounted at /universe")
+	overlayWork := fs.String("overlay-work", "", "optional same-mount overlayfs workdir")
+	uniSock := fs.String("u-srv", "", "scoped 9P2000 Unix socket mounted at /mnt/u")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
 	netMode := fs.String("net", "none", "network namespace mode (none or host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *uniSock, *selfBin, *netMode, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *overlayWork, *uniSock, *selfBin, *netMode, fs.Args())
 }

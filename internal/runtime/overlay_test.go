@@ -9,8 +9,8 @@ import (
 )
 
 func TestOverlayPathsAndMountData(t *testing.T) {
-	base, upper, work, merged := runtime.OverlayPaths("/var/lib/planb/work", "root/rails/python")
-	wantBase := filepath.FromSlash("/var/lib/planb/work/root/rails/python")
+	base, upper, work, merged := runtime.OverlayPaths("/var/run/planb", "root/rails/python")
+	wantBase := filepath.FromSlash("/var/run/planb/root/rails/python")
 	if base != wantBase {
 		t.Fatalf("base = %q, want %q", base, wantBase)
 	}

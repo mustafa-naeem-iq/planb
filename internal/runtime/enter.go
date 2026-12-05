@@ -16,8 +16,8 @@ func BuildEnterArgs(pid int, command []string) []string {
 	return args
 }
 
-// ShortSockPath returns a short Unix domain socket path under workRoot/socks
+// ShortSockPath returns a short Unix domain socket path under runRoot/srv
 // to stay well below Linux's 108-byte sun_path limit under deep nesting.
-func ShortSockPath(workRoot string, seq int64) string {
-	return filepath.Join(workRoot, "socks", fmt.Sprintf("u-%d.sock", seq))
+func ShortSockPath(runRoot string, seq int64) string {
+	return filepath.Join(runRoot, "srv", fmt.Sprintf("u-%d.sock", seq))
 }
