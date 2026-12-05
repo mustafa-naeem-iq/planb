@@ -560,14 +560,22 @@ func mountMinimalDev(rootFS string) {
 	if err := os.MkdirAll(devDir, 0755); err != nil {
 		return
 	}
-	for _, name := range []string{"null", "zero", "random", "urandom"} {
+	for _, name := range []string{"null", "zero", "random", "urandom", "tty"} {
 		src := filepath.Join("/dev", name)
 		dst := filepath.Join(devDir, name)
+		_ = os.Remove(dst)
 		if f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0666); err == nil {
 			_ = f.Close()
 			_ = syscall.Mount(src, dst, "", syscall.MS_BIND, "")
 		}
 	}
+	ptsDir := filepath.Join(devDir, "pts")
+	if err := os.MkdirAll(ptsDir, 0755); err == nil {
+		_ = syscall.Mount("devpts", ptsDir, "devpts", syscall.MS_NOSUID|syscall.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620")
+	}
+	ptmx := filepath.Join(devDir, "ptmx")
+	_ = os.Remove(ptmx)
+	_ = os.Symlink("pts/ptmx", ptmx)
 }
 
 func pivotInto(newRoot string) error {
