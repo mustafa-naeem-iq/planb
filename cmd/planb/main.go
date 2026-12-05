@@ -574,6 +574,21 @@ func cmdOpen(args []string) error {
 			if !flagProvided(fs, "upper") {
 				*upperDir = cfg.Dir
 			}
+		} else if binPath, info, ok := resolvePackedTarget(rawTarget); ok {
+			if flagProvided(fs, "net") {
+				if *netMode != "none" && *netMode != "host" {
+					return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
+				}
+				info.Manifest.Net = *netMode
+			}
+			cmd := extra
+			if len(cmd) > 0 && cmd[0] == "--" {
+				cmd = cmd[1:]
+			}
+			if len(cmd) == 0 {
+				cmd = []string{"/bin/sh"}
+			}
+			return runPackedCommand(binPath, info, cmd)
 		}
 	}
 
@@ -940,18 +955,41 @@ func cmdPack(args []string) error {
 	return nil
 }
 
-func runPackedBinary(exe string, info pack.BundleInfo, extraArgs []string) error {
-	cacheDir, err := pack.ExtractCached(exe, info, defaultCacheDir)
-	if err != nil {
-		return err
+func resolvePackedTarget(raw string) (string, pack.BundleInfo, bool) {
+	if raw == "" {
+		return "", pack.BundleInfo{}, false
 	}
+	if abs, err := filepath.Abs(raw); err == nil {
+		if info, ok, ierr := pack.Inspect(abs); ierr == nil && ok {
+			return abs, info, true
+		}
+	}
+	if !strings.Contains(raw, "/") {
+		if found, err := exec.LookPath(raw); err == nil {
+			if info, ok, ierr := pack.Inspect(found); ierr == nil && ok {
+				return found, info, true
+			}
+		}
+	}
+	return "", pack.BundleInfo{}, false
+}
 
+func runPackedBinary(exe string, info pack.BundleInfo, extraArgs []string) error {
 	cmd := append([]string(nil), info.Manifest.Command...)
 	if os.Getenv("PLANB_SHELL") == "1" {
 		cmd = []string{"/bin/sh"}
 	} else {
 		cmd = append(cmd, extraArgs...)
 	}
+	return runPackedCommand(exe, info, cmd)
+}
+
+func runPackedCommand(binPath string, info pack.BundleInfo, cmd []string) error {
+	cacheDir, err := pack.ExtractCached(binPath, info, defaultCacheDir)
+	if err != nil {
+		return err
+	}
+
 	if len(cmd) == 0 {
 		cmd = []string{"/bin/sh"}
 	}

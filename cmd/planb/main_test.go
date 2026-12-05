@@ -116,3 +116,31 @@ func TestCmdPackEntrypointSymlink(t *testing.T) {
 		t.Fatalf("Manifest.Command = %#v, want [/app/neofetch]", info.Manifest.Command)
 	}
 }
+
+func TestResolvePackedTarget(t *testing.T) {
+	tmp := t.TempDir()
+	plain := filepath.Join(tmp, "plain")
+	if err := os.WriteFile(plain, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := resolvePackedTarget(plain); ok {
+		t.Fatalf("expected resolvePackedTarget(%q) == false", plain)
+	}
+
+	pkgDir := filepath.Join(tmp, "pkgdb")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "alpine/bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pkgDir, "alpine/bin/sh"), []byte("sh"), 0755)
+	stub := filepath.Join(tmp, "stub")
+	_ = os.WriteFile(stub, []byte("STUB"), 0755)
+	packed := filepath.Join(tmp, "mytool")
+
+	if err := cmdPack([]string{"-o", packed, "--pkg", "alpine", "--pkgdir", pkgDir, "--stub", stub, "--name", "mytool"}); err != nil {
+		t.Fatal(err)
+	}
+	gotPath, gotInfo, ok := resolvePackedTarget(packed)
+	if !ok || gotPath != packed || gotInfo.Manifest.Name != "mytool" {
+		t.Fatalf("resolvePackedTarget(%q) = (%q, %+v, %v)", packed, gotPath, gotInfo.Manifest, ok)
+	}
+}
