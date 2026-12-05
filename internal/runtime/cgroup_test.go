@@ -77,3 +77,22 @@ func TestAttachCgroupAndReadUsage(t *testing.T) {
 		t.Fatalf("expected empty cgroup dir removed after CleanupCgroup, stat err=%v", err)
 	}
 }
+
+func TestIsSysFsCgroupPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/sys/fs/cgroup", true},
+		{"/sys/fs/cgroup/", true},
+		{"/sys/fs/cgroup/planb", true},
+		{"/sys/fs/cgroup2", false},
+		{"/tmp/cg", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := runtime.IsSysFsCgroupPath(tc.path); got != tc.want {
+			t.Errorf("IsSysFsCgroupPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}

@@ -90,6 +90,15 @@ func ReadCgroupUsage(baseDir, relPath string) (memBytes uint64, cpuUsec uint64, 
 	return memBytes, cpuUsec, nil
 }
 
+// IsSysFsCgroupPath reports whether path lives under Linux's default /sys/fs/cgroup hierarchy.
+func IsSysFsCgroupPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	clean := filepath.Clean(path)
+	return clean == "/sys/fs/cgroup" || strings.HasPrefix(clean, "/sys/fs/cgroup/")
+}
+
 // CleanupCgroup removes the leaf "self" sub-cgroup and target cgroup directory (best-effort).
 func CleanupCgroup(baseDir, relPath string) {
 	if baseDir == "" || relPath == "" {

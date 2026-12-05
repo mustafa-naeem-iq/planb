@@ -43,6 +43,9 @@ func NewLinuxSpawner(cgroupRoot, pkgDir, runDir string, rootless bool) (*LinuxSp
 	if runDir == "" {
 		runDir = "/var/run/planb"
 	}
+	if err := ensureCgroupV2Mounted(cgroupRoot, rootless); err != nil {
+		return nil, err
+	}
 	return &LinuxSpawner{
 		CgroupRoot:   cgroupRoot,
 		PkgDir:       pkgDir,
@@ -50,6 +53,34 @@ func NewLinuxSpawner(cgroupRoot, pkgDir, runDir string, rootless bool) (*LinuxSp
 		Rootless:     rootless,
 		layersByPath: make(map[string][]string),
 	}, nil
+}
+
+func ensureCgroupV2Mounted(cgroupRoot string, rootless bool) error {
+	if rootless || !IsSysFsCgroupPath(cgroupRoot) {
+		return nil
+	}
+	const cgroupMount = "/sys/fs/cgroup"
+	const ctrlFile = cgroupMount + "/cgroup.controllers"
+	if _, err := os.Stat(ctrlFile); err != nil {
+		_ = os.MkdirAll(cgroupMount, 0755)
+		if merr := syscall.Mount("none", cgroupMount, "cgroup2", 0, ""); merr != nil {
+			if _, serr := os.Stat(ctrlFile); serr != nil {
+				return fmt.Errorf("runtime: auto-mount cgroup2 on %s: %w", cgroupMount, merr)
+			}
+		}
+	}
+	if raw, err := os.ReadFile(ctrlFile); err == nil {
+		avail := make(map[string]bool)
+		for _, f := range strings.Fields(string(raw)) {
+			avail[f] = true
+		}
+		for _, want := range []string{"cpu", "memory"} {
+			if avail[want] {
+				_ = os.WriteFile(filepath.Join(cgroupMount, "cgroup.subtree_control"), []byte("+"+want+"\n"), 0644)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *LinuxSpawner) getLayers(path string) []string {
@@ -305,7 +336,11 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 
 	var appliedCgroupRoot string
 	if s.CgroupRoot != "" && !s.Rootless {
-		if err := AttachCgroup(s.CgroupRoot, spec.CgroupPath, cmd.Process.Pid); err != nil {
+		err := ensureCgroupV2Mounted(s.CgroupRoot, s.Rootless)
+		if err == nil {
+			err = AttachCgroup(s.CgroupRoot, spec.CgroupPath, cmd.Process.Pid)
+		}
+		if err != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 			CleanupCgroup(s.CgroupRoot, spec.CgroupPath)
