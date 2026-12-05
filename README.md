@@ -4,7 +4,7 @@ A daemonless, recursive runtime built in Go that dissolves the boundary between 
 
 ## Architecture
 
-- **Control Plane (Pure Plan 9):** Every running entity is a recursive **Universe** exposing a live `9P2000` control tree (`/cons`, `/ctl`, `/status`, `/usage`, `/sub/*`, `/srv/*`) mounted inside child Universes at `/mnt/u`.
+- **Control Plane (Pure Plan 9):** Every running entity is a recursive **Universe** exposing a live `9P2000` control tree (`/cons`, `/ctl`, `/status`, `/usage`, `/sub/*`, `/srv/*`) mounted inside child Universes at `/mnt/univ`.
 - **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces (`CLONE_NEWNET` air-gapped by default with opt-in `--net host`, dropped Linux capabilities, `PR_SET_NO_NEW_PRIVS`, and pure-Go `seccomp-bpf`), dynamic `cgroups v2` accounting (`self` + descendants), and hermetic `overlayfs` + `pivot_root`.
 - **Package Database (`internal/pkg`):** Pulls OCI image layers directly over HTTPS (`planb pull`) into `/var/db/planb/pkg/<pkg>/` with zero Docker daemon required.
 - **Cross-Platform Core:** Recursive Universe supervision, store/OCI unpacking, and the `9P2000` wire server/client are 100% pure Go and verified natively on both macOS and Linux.
@@ -34,7 +34,7 @@ sudo ./bin/planb-linux-arm64 serve --name root &
 # Open a networked Universe (--net host) or air-gapped sandbox (default --net none)
 sudo ./bin/planb-linux-arm64 open --pkg alpine --net host uni1
 
-# Inside uni1 (/mnt/u), install any tool (e.g., apk add nano) and open it in an air-gapped child Universe:
+# Inside uni1 (/mnt/univ), install any tool (e.g., apk add nano) and open it in an air-gapped child Universe:
 apk add --no-cache nano
 planb open nano
 ```

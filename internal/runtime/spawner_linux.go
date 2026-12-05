@@ -22,7 +22,7 @@ import (
 
 // LinuxSpawner spawns Universes inside isolated Linux namespaces with accounting-only
 // cgroups v2, stacked overlayfs + pivot_root isolation, auto-injected /bin/planb,
-// a scoped /mnt/u 9P2000 mount, and a live PTY console (/cons).
+// a scoped /mnt/univ 9P2000 mount, and a live PTY console (/cons).
 type LinuxSpawner struct {
 	CgroupRoot   string
 	PkgDir       string
@@ -199,7 +199,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		if err != nil {
 			s.deleteLayers(spec.CgroupPath)
 			CleanupOverlay(extraWorkDir)
-			return nil, fmt.Errorf("runtime: listen /mnt/u 9p socket: %w", err)
+			return nil, fmt.Errorf("runtime: listen /mnt/univ 9p socket: %w", err)
 		}
 		uniListener = ln
 		srv := fs9p.NewServer(spec.Self)
@@ -260,7 +260,7 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		args = append(args, "--chdir", spec.WorkDir)
 	}
 	if uniSock != "" {
-		args = append(args, "--u-srv", uniSock)
+		args = append(args, "--univ-srv", uniSock)
 	}
 	if selfBin, err := os.Executable(); err == nil && selfBin != "" {
 		if resolved, rerr := filepath.EvalSymlinks(selfBin); rerr == nil {
@@ -415,12 +415,12 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, chdir
 			copyHostDNS(rootFS)
 		}
 		if uniSock != "" {
-			uniDir := filepath.Join(rootFS, "mnt", "u")
+			uniDir := filepath.Join(rootFS, "mnt", "univ")
 			if err := os.MkdirAll(uniDir, 0755); err != nil {
-				return fmt.Errorf("init-child: mkdir /mnt/u: %w", err)
+				return fmt.Errorf("init-child: mkdir /mnt/univ: %w", err)
 			}
 			if err := syscall.Mount(uniSock, uniDir, "9p", 0, "trans=unix,version=9p2000,uname=planb"); err != nil {
-				return fmt.Errorf("init-child: mount /mnt/u 9p: %w", err)
+				return fmt.Errorf("init-child: mount /mnt/univ 9p: %w", err)
 			}
 		}
 		if err := pivotInto(rootFS); err != nil {

@@ -28,7 +28,7 @@ const (
 	defaultPkgDir   = "/var/db/planb/pkg"
 	defaultCacheDir = "/var/db/planb/cache"
 	defaultRunDir   = "/var/run/planb"
-	defaultUniMnt   = "/mnt/u"
+	defaultUniMnt   = "/mnt/univ"
 )
 
 func main() {
@@ -501,7 +501,7 @@ func streamConsole(r io.Reader, w io.Writer) error {
 	}()
 
 	// Use explicit Read/Write instead of io.Copy(os.Stdout, r) so Go on Linux does not
-	// invoke splice/copy_file_range against a 0-length v9fs stream file (/mnt/u/*/cons).
+	// invoke splice/copy_file_range against a 0-length v9fs stream file (/mnt/univ/*/cons).
 	buf := make([]byte, 4096)
 	for {
 		n, rerr := r.Read(buf)
@@ -621,7 +621,7 @@ func cmdOpen(args []string) error {
 		return resolveOpenCommand(shortName, extra)
 	}
 
-	// Inside a Universe: interact directly via mounted /mnt/u 9P tree!
+	// Inside a Universe: interact directly via mounted /mnt/univ 9P tree!
 	if !flagProvided(fs, "srv") && inUniverse() {
 		localDir := universeLocalPath(target)
 		statusPath := filepath.Join(localDir, "status")
@@ -748,7 +748,7 @@ func cmdInitChild(args []string) error {
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir")
 	overlayWork := fs.String("overlay-work", "", "optional same-mount overlayfs workdir")
 	chdir := fs.String("chdir", "", "optional working directory inside child universe")
-	uniSock := fs.String("u-srv", "", "scoped 9P2000 Unix socket mounted at /mnt/u")
+	uniSock := fs.String("univ-srv", "", "scoped 9P2000 Unix socket mounted at /mnt/univ")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
 	netMode := fs.String("net", "none", "network namespace mode (none or host)")
 	if err := fs.Parse(args); err != nil {

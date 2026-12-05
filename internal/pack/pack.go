@@ -55,6 +55,7 @@ func shouldSkipRel(rel string) bool {
 	clean := strings.TrimPrefix(path.Clean(filepath.ToSlash(rel)), "./")
 	switch {
 	case clean == ".planb",
+		clean == "mnt/univ" || strings.HasPrefix(clean, "mnt/univ/"),
 		clean == "mnt/u" || strings.HasPrefix(clean, "mnt/u/"),
 		clean == "universe" || strings.HasPrefix(clean, "universe/"),
 		clean == "proc" || strings.HasPrefix(clean, "proc/"),
