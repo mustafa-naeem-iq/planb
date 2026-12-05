@@ -84,6 +84,7 @@ func TestPkgExtractLayerAndWhiteouts(t *testing.T) {
 		{name: "etc/keep.conf", typeflag: tar.TypeReg, body: "keep=1"},
 		{name: "dir", typeflag: tar.TypeDir},
 		{name: "dir/a.txt", typeflag: tar.TypeReg, body: "a"},
+		{name: "tmp", typeflag: tar.TypeDir, mode: 01777},
 	})
 	if err := pkg.ExtractGzipLayer(dest, bytes.NewReader(layer1)); err != nil {
 		t.Fatalf("ExtractGzipLayer(layer1): %v", err)
@@ -113,6 +114,13 @@ func TestPkgExtractLayerAndWhiteouts(t *testing.T) {
 	linkTarget, err := os.Readlink(filepath.Join(dest, "bin/hello"))
 	if err != nil || linkTarget != "../usr/bin/hello" {
 		t.Fatalf("expected symlink ../usr/bin/hello, got %q (%v)", linkTarget, err)
+	}
+	tmpInfo, err := os.Stat(filepath.Join(dest, "tmp"))
+	if err != nil {
+		t.Fatalf("stat tmp: %v", err)
+	}
+	if tmpInfo.Mode()&os.ModeSticky == 0 || tmpInfo.Mode().Perm() != 0777 {
+		t.Fatalf("tmp mode = %v (%04o), want 1777", tmpInfo.Mode(), tmpInfo.Mode().Perm())
 	}
 
 	// Path traversal entry must fail cleanly.

@@ -160,22 +160,19 @@ func ExtractTarLayer(destDir string, r io.Reader) error {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			mode := os.FileMode(hdr.Mode) & 0777
-			if mode == 0 {
-				mode = 0755
-			}
+			mode := tarFileMode(hdr.Mode, true)
 			// Keep directories owner-writable during extraction; multi-layer archives may write inside.
-			if err := os.MkdirAll(target, mode|0700); err != nil {
+			if err := os.MkdirAll(target, (mode&0777)|0700); err != nil {
+				return err
+			}
+			if err := os.Chmod(target, mode|0700); err != nil {
 				return err
 			}
 
 		case tar.TypeReg, tar.TypeRegA:
 			_ = os.RemoveAll(target)
-			mode := os.FileMode(hdr.Mode) & 0777
-			if mode == 0 {
-				mode = 0644
-			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			mode := tarFileMode(hdr.Mode, false)
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode&0777)
 			if err != nil {
 				return err
 			}
@@ -186,6 +183,9 @@ func ExtractTarLayer(destDir string, r io.Reader) error {
 			}
 			if closeErr != nil {
 				return closeErr
+			}
+			if err := os.Chmod(target, mode); err != nil {
+				return err
 			}
 
 		case tar.TypeSymlink:
@@ -214,6 +214,26 @@ func ExtractTarLayer(destDir string, r io.Reader) error {
 		}
 	}
 	return nil
+}
+
+func tarFileMode(raw int64, isDir bool) os.FileMode {
+	if raw&07777 == 0 {
+		if isDir {
+			return 0755
+		}
+		return 0644
+	}
+	mode := os.FileMode(raw & 0777)
+	if raw&01000 != 0 {
+		mode |= os.ModeSticky
+	}
+	if raw&02000 != 0 {
+		mode |= os.ModeSetgid
+	}
+	if raw&04000 != 0 {
+		mode |= os.ModeSetuid
+	}
+	return mode
 }
 
 func cleanArchiveRel(raw string) (string, error) {

@@ -244,7 +244,7 @@ func writeLayerTree(tw *tar.Writer, rootDir string, skip map[string]bool, seenDi
 			hdr := &tar.Header{
 				Name:     rel + "/",
 				Typeflag: tar.TypeDir,
-				Mode:     int64(mode.Perm()),
+				Mode:     tarUnixMode(mode),
 			}
 			return tw.WriteHeader(hdr)
 
@@ -266,7 +266,7 @@ func writeLayerTree(tw *tar.Writer, rootDir string, skip map[string]bool, seenDi
 				Name:     rel,
 				Typeflag: tar.TypeReg,
 				Size:     info.Size(),
-				Mode:     int64(mode.Perm()),
+				Mode:     tarUnixMode(mode),
 			}
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
@@ -284,6 +284,20 @@ func writeLayerTree(tw *tar.Writer, rootDir string, skip map[string]bool, seenDi
 			return nil
 		}
 	})
+}
+
+func tarUnixMode(mode os.FileMode) int64 {
+	m := int64(mode.Perm())
+	if mode&os.ModeSticky != 0 {
+		m |= 01000
+	}
+	if mode&os.ModeSetgid != 0 {
+		m |= 02000
+	}
+	if mode&os.ModeSetuid != 0 {
+		m |= 04000
+	}
+	return m
 }
 
 // Inspect checks whether binPath carries a valid PLANBPK1 embedded payload footer.
