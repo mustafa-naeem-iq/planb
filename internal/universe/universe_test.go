@@ -396,3 +396,34 @@ func TestExecCtlNetMode(t *testing.T) {
 		t.Fatalf("expected ErrInvalidCommand for net=bridge, got %v", err)
 	}
 }
+
+func TestExecCtlUpperDir(t *testing.T) {
+	spawner := newFakeSpawner()
+	root, err := universe.NewRoot("root", spawner)
+	if err != nil {
+		t.Fatalf("NewRoot failed: %v", err)
+	}
+
+	if _, err := root.ExecCtl(`spawn proj pkg=alpine upper=/tmp/demo-app cmd=/bin/sh`); err != nil {
+		t.Fatalf("ExecCtl upper= failed: %v", err)
+	}
+	proj, ok := root.Child("proj")
+	if !ok {
+		t.Fatalf("expected child 'proj' to exist")
+	}
+	if proj.UpperDir() != "/tmp/demo-app" {
+		t.Fatalf("proj.UpperDir() = %q, want /tmp/demo-app", proj.UpperDir())
+	}
+	if !strings.Contains(proj.Status(), "upper=/tmp/demo-app\n") {
+		t.Fatalf("proj.Status() missing upper=/tmp/demo-app:\n%s", proj.Status())
+	}
+
+	for _, bad := range []string{
+		`spawn rel upper=rel/path cmd=/bin/sh`,
+		`spawn unclean upper=/tmp/demo/../etc cmd=/bin/sh`,
+	} {
+		if _, err := root.ExecCtl(bad); !errors.Is(err, universe.ErrInvalidCommand) {
+			t.Fatalf("expected ErrInvalidCommand for %q, got %v", bad, err)
+		}
+	}
+}

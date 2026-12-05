@@ -151,6 +151,9 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	if len(lowers) > 0 {
 		var upper string
 		overlayBase, upper, _, _ = OverlayPaths(s.WorkDir, spec.CgroupPath)
+		if spec.UpperDir != "" {
+			upper = spec.UpperDir
+		}
 		pkgLowerFlag = FormatLowerDirs(lowers)
 		s.setLayers(spec.CgroupPath, StackLowerDirs(upper, lowers))
 	}
@@ -216,6 +219,9 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	}
 	if pkgLowerFlag != "" {
 		args = append(args, "--pkg-lower", pkgLowerFlag, "--overlay-base", overlayBase)
+	}
+	if spec.UpperDir != "" {
+		args = append(args, "--upper", spec.UpperDir)
 	}
 	if uniSock != "" {
 		args = append(args, "--universe-sock", uniSock)
@@ -324,7 +330,7 @@ func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin, netMode string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, uniSock, selfBin, netMode string, command []string) error {
 	goruntime.LockOSThread()
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
@@ -343,6 +349,9 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin, netMode st
 
 	if pkgLower != "" && overlayBase != "" {
 		upper := filepath.Join(overlayBase, "upper")
+		if upperDir != "" {
+			upper = upperDir
+		}
 		work := filepath.Join(overlayBase, "work")
 		merged := filepath.Join(overlayBase, "merged")
 		for _, d := range []string{upper, work, merged} {
@@ -375,6 +384,11 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin, netMode st
 		}
 		if err := pivotInto(rootFS); err != nil {
 			return fmt.Errorf("init-child: pivot_root: %w", err)
+		}
+		if upperDir != "" {
+			if info, err := os.Stat("/app"); err == nil && info.IsDir() {
+				_ = os.Chdir("/app")
+			}
 		}
 		_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 		if os.Getenv("HOME") == "" {

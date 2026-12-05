@@ -44,6 +44,8 @@ func main() {
 		err = cmdWrite(os.Args[2:])
 	case "open":
 		err = cmdOpen(os.Args[2:])
+	case "init":
+		err = cmdInit(os.Args[2:])
 	case "enter":
 		err = cmdEnter(os.Args[2:])
 	case "init-child":
@@ -66,10 +68,11 @@ Usage:
   planb serve [--name root] [--sock /tmp/planb.sock] [--store /var/lib/planb/store] [--work /var/lib/planb/work] [--dry-run] [--rootless]
   planb pull  [--store /var/lib/planb/store] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb store [--store /var/lib/planb/store]
+  planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
   planb ls    [--sock /tmp/planb.sock] <path>
   planb cat   [--sock /tmp/planb.sock] <path>
   planb write [--sock /tmp/planb.sock] <path> <text...>
-  planb open  [--sock /tmp/planb.sock] [--pkg <name>] <universe-or-bin> [-- cmd...]
+  planb open  [--sock /tmp/planb.sock] [--pkg <name>] [--net none|host] [--upper <dir>] <universe-or-dir-or-bin> [-- cmd...]
   planb enter [--sock /tmp/planb.sock] <universe-path> [cmd...]`)
 }
 
@@ -346,10 +349,94 @@ func resolveOpenCommand(name string, extra []string) []string {
 	return []string{"/bin/sh"}
 }
 
-func buildSpawnLine(name, pkg, netMode string, command []string) string {
+type projectConfig struct {
+	Name string
+	Pkg  string
+	Net  string
+	Dir  string
+}
+
+func writeProjectConfig(dir, name, pkg, netMode string) error {
+	if err := os.MkdirAll(filepath.Join(dir, "app"), 0755); err != nil {
+		return err
+	}
+	content := fmt.Sprintf("name=%s\npkg=%s\nnet=%s\n", name, pkg, netMode)
+	return os.WriteFile(filepath.Join(dir, ".planb"), []byte(content), 0644)
+}
+
+func loadProjectConfig(dir string) (projectConfig, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return projectConfig{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(absDir, ".planb"))
+	if err != nil {
+		return projectConfig{}, err
+	}
+	cfg := projectConfig{
+		Name: filepath.Base(absDir),
+		Pkg:  "alpine",
+		Net:  "none",
+		Dir:  absDir,
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || v == "" {
+			continue
+		}
+		switch k {
+		case "name":
+			cfg.Name = v
+		case "pkg":
+			cfg.Pkg = v
+		case "net":
+			cfg.Net = v
+		}
+	}
+	return cfg, nil
+}
+
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	pkg := fs.String("pkg", "alpine", "base package name from store")
+	netMode := fs.String("net", "none", "default network mode (none or host)")
+	name := fs.String("name", "", "universe name (defaults to directory basename)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *netMode != "none" && *netMode != "host" {
+		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
+	}
+	if *pkg == "" {
+		return fmt.Errorf("--pkg must not be empty")
+	}
+	dir := "."
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	uniName := *name
+	if uniName == "" {
+		uniName = filepath.Base(absDir)
+	}
+	if err := writeProjectConfig(absDir, uniName, *pkg, *netMode); err != nil {
+		return err
+	}
+	fmt.Printf("planb: initialized universe root %s (name=%s pkg=%s net=%s app=%s)\n",
+		absDir, uniName, *pkg, *netMode, filepath.Join(absDir, "app"))
+	return nil
+}
+
+func buildSpawnLine(name, pkg, netMode, upperDir string, command []string) string {
 	parts := []string{"spawn", name}
 	if pkg != "" {
 		parts = append(parts, "pkg="+pkg)
+	}
+	if upperDir != "" {
+		parts = append(parts, "upper="+quoteCtlArg(upperDir))
 	}
 	if netMode != "" {
 		parts = append(parts, "net="+netMode)
@@ -421,19 +508,59 @@ func cmdOpen(args []string) error {
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
 	pkg := fs.String("pkg", "", "optional store package name for new universe")
 	netMode := fs.String("net", "none", "network mode: none (isolated CLONE_NEWNET) or host")
+	upperDir := fs.String("upper", "", "persistent overlayfs upperdir (universe filesystem root)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+
+	var rawTarget string
+	var extra []string
+	var isProjectOpen bool
+
+	if fs.NArg() == 0 {
+		if !inUniverse() {
+			if _, err := os.Stat(".planb"); err == nil {
+				rawTarget = "."
+			}
+		}
+		if rawTarget == "" {
+			return fmt.Errorf("usage: planb open [--sock path] [--pkg name] [--net none|host] [--upper dir] <universe-or-dir-or-bin> [-- cmd...]")
+		}
+	} else {
+		rawTarget = fs.Arg(0)
+		extra = fs.Args()[1:]
+	}
+
+	if !inUniverse() {
+		if cfg, err := loadProjectConfig(rawTarget); err == nil {
+			rawTarget = cfg.Name
+			isProjectOpen = true
+			if !flagProvided(fs, "pkg") {
+				*pkg = cfg.Pkg
+			}
+			if !flagProvided(fs, "net") {
+				*netMode = cfg.Net
+			}
+			if !flagProvided(fs, "upper") {
+				*upperDir = cfg.Dir
+			}
+		}
+	}
+
 	if *netMode != "none" && *netMode != "host" {
 		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
 	}
-	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: planb open [--sock path] [--pkg name] [--net none|host] <universe-or-bin> [-- cmd...]")
+	if *upperDir != "" {
+		absUpper, err := filepath.Abs(*upperDir)
+		if err != nil {
+			return err
+		}
+		*upperDir = absUpper
 	}
 
-	rawTarget := strings.TrimRight(fs.Arg(0), "/")
+	rawTarget = strings.TrimRight(rawTarget, "/")
 	if rawTarget == "" {
-		return fmt.Errorf("invalid target %q", fs.Arg(0))
+		return fmt.Errorf("invalid target %q", rawTarget)
 	}
 
 	target := rawTarget
@@ -449,15 +576,28 @@ func cmdOpen(args []string) error {
 			parentCtl = prefix + "/ctl"
 		}
 	}
-	extra := fs.Args()[1:]
+
+	openCmd := func() []string {
+		if isProjectOpen {
+			cleaned := extra
+			if len(cleaned) > 0 && cleaned[0] == "--" {
+				cleaned = cleaned[1:]
+			}
+			if len(cleaned) > 0 {
+				return cleaned
+			}
+			return []string{"/bin/sh"}
+		}
+		return resolveOpenCommand(shortName, extra)
+	}
 
 	// Inside a Universe: interact directly via mounted /universe/9p tree!
 	if !flagProvided(fs, "sock") && inUniverse() {
 		localDir := universeLocalPath(target)
 		statusPath := filepath.Join(localDir, "status")
 		if waitNeedSpawn(func() ([]byte, error) { return os.ReadFile(statusPath) }) {
-			cmd := resolveOpenCommand(shortName, extra)
-			line := buildSpawnLine(shortName, *pkg, *netMode, cmd)
+			cmd := openCmd()
+			line := buildSpawnLine(shortName, *pkg, *netMode, *upperDir, cmd)
 			if err := os.WriteFile(universeLocalPath(parentCtl), []byte(line), 0666); err != nil {
 				return err
 			}
@@ -492,8 +632,8 @@ func cmdOpen(args []string) error {
 		return err
 	}
 	if waitNeedSpawn(func() ([]byte, error) { return ctrlCli.ReadFile(target + "/status") }) {
-		cmd := resolveOpenCommand(shortName, extra)
-		line := buildSpawnLine(shortName, *pkg, *netMode, cmd)
+		cmd := openCmd()
+		line := buildSpawnLine(shortName, *pkg, *netMode, *upperDir, cmd)
 		if werr := ctrlCli.WriteFile(parentCtl, []byte(line)); werr != nil {
 			_ = ctrlCli.Close()
 			return werr
@@ -575,11 +715,12 @@ func cmdInitChild(args []string) error {
 	rootFS := fs.String("rootfs", "", "optional rootfs directory for pivot_root")
 	pkgLower := fs.String("pkg-lower", "", "read-only package store rootfs for overlayfs")
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
+	upperDir := fs.String("upper", "", "persistent overlayfs upperdir")
 	uniSock := fs.String("universe-sock", "", "scoped 9P2000 Unix socket mounted at /universe")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
 	netMode := fs.String("net", "none", "network namespace mode (none or host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, *selfBin, *netMode, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *uniSock, *selfBin, *netMode, fs.Args())
 }

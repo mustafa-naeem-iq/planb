@@ -38,3 +38,12 @@ sudo ./bin/planb-linux-arm64 open --pkg python --net host uni1
 apk add --no-cache nano
 planb open nano
 ```
+
+## Folder-as-Universe Dev Container (`planb init`)
+
+```bash
+# Make the current project directory the persistent Universe '/' (app files under /app)
+mkdir my-app && cd my-app
+sudo ./bin/planb-linux-arm64 init --pkg alpine --net host
+sudo ./bin/planb-linux-arm64 open .
+```

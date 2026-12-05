@@ -3,6 +3,7 @@ package universe
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ type Spec struct {
 	Command    []string
 	RootFS     string
 	Package    string
+	UpperDir   string
 	NetMode    string
 	CgroupPath string
 	Self       *Universe
@@ -71,6 +73,7 @@ type Universe struct {
 	command  []string
 	rootFS   string
 	pkg      string
+	upperDir string
 	netMode  string
 	parent   *Universe
 	children map[string]*Universe
@@ -205,6 +208,12 @@ func (u *Universe) NetMode() string {
 	return u.netMode
 }
 
+func (u *Universe) UpperDir() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.upperDir
+}
+
 func (u *Universe) Command() []string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
@@ -309,6 +318,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		command:  cmdCopy,
 		rootFS:   spec.RootFS,
 		pkg:      spec.Package,
+		upperDir: spec.UpperDir,
 		netMode:  spec.NetMode,
 		parent:   u,
 		children: make(map[string]*Universe),
@@ -396,6 +406,7 @@ func (u *Universe) Status() string {
 	cmd := strings.Join(u.command, " ")
 	rootFS := u.rootFS
 	pkg := u.pkg
+	upperDir := u.upperDir
 	netMode := u.netMode
 	childCount := len(u.children)
 	proc := u.proc
@@ -419,6 +430,9 @@ func (u *Universe) Status() string {
 	}
 	if pkg != "" {
 		fmt.Fprintf(&sb, "pkg=%s\n", pkg)
+	}
+	if upperDir != "" {
+		fmt.Fprintf(&sb, "upper=%s\n", upperDir)
 	}
 	if netMode != "" {
 		fmt.Fprintf(&sb, "net=%s\n", netMode)
@@ -458,7 +472,7 @@ func ParseStatusPID(status string) (int, error) {
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:
-//   - spawn <name> [pkg=<name>] [rootfs=<path>] [net=none|host] [cmd=<exec args...>]
+//   - spawn <name> [pkg=<name>] [rootfs=<path>] [upper=<abs-path>] [net=none|host] [cmd=<exec args...>]
 //   - kill
 func (u *Universe) ExecCtl(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
@@ -493,6 +507,20 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 				spec.Package = strings.TrimPrefix(tok, "pkg=")
 			case strings.HasPrefix(tok, "rootfs="):
 				spec.RootFS = strings.TrimPrefix(tok, "rootfs=")
+			case strings.HasPrefix(tok, "upper="):
+				raw := strings.TrimPrefix(tok, "upper=")
+				if raw == "" || !filepath.IsAbs(raw) {
+					return "", fmt.Errorf("%w: invalid upperdir %q", ErrInvalidCommand, raw)
+				}
+				cleaned := filepath.Clean(raw)
+				trimmed := strings.TrimRight(raw, "/")
+				if trimmed == "" {
+					trimmed = "/"
+				}
+				if cleaned != trimmed {
+					return "", fmt.Errorf("%w: uncleaned upperdir %q", ErrInvalidCommand, raw)
+				}
+				spec.UpperDir = cleaned
 			case strings.HasPrefix(tok, "net="):
 				mode := strings.TrimPrefix(tok, "net=")
 				if mode != "none" && mode != "host" {
