@@ -2,7 +2,7 @@
 
 package runtime
 
-import "planb/internal/universe"
+import "github.com/mustafa-naeem-iq/planb/internal/universe"
 
 func NewLinuxSpawner(_, _, _ string, _ bool) (universe.Spawner, error) {
 	return nil, ErrLinuxRequired

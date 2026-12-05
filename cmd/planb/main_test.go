@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"planb/internal/pack"
+	"github.com/mustafa-naeem-iq/planb/internal/pack"
 )
 
 func TestInitAndProjectConfig(t *testing.T) {

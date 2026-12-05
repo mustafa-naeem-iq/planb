@@ -1,52 +1,67 @@
 # PlanB
 
-A daemonless, recursive runtime built in Go that dissolves the boundary between operating system and application by combining **Plan 9's `9P2000` namespace philosophy** with **native Linux execution** (`Namespaces` + `cgroups v2` accounting + `overlayfs` + `pivot_root`).
+A daemonless, recursive runtime built in pure Go (`CGO_ENABLED=0`, zero external dependencies) that combines **Plan 9's `9P2000` namespace philosophy** with **native Linux execution** (`Namespaces` + `cgroups v2` + `overlayfs` + `pivot_root`).
 
 ## Architecture
 
-- **Control Plane (Pure Plan 9):** Every running entity is a recursive **Universe** exposing a live `9P2000` control tree (`/cons`, `/ctl`, `/status`, `/usage`, `/sub/*`, `/srv/*`) mounted inside child Universes at `/mnt/univ`.
-- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces (`CLONE_NEWNET` air-gapped by default with opt-in `--net host`, dropped Linux capabilities, `PR_SET_NO_NEW_PRIVS`, and pure-Go `seccomp-bpf`), dynamic `cgroups v2` accounting (`self` + descendants), and hermetic `overlayfs` + `pivot_root`.
-- **Package Database (`internal/pkg`):** Pulls OCI image layers directly over HTTPS (`planb pull`) into `/var/db/planb/pkg/<pkg>/` with zero Docker daemon required.
-- **Cross-Platform Core:** Recursive Universe supervision, store/OCI unpacking, and the `9P2000` wire server/client are 100% pure Go and verified natively on both macOS and Linux.
+- **Control Plane (`9P2000`):** Every running **Universe** exposes a live `9P2000` control tree (`/cons`, `/ctl`, `/status`, `/usage`, `/sub/*`, `/srv/*`) mounted inside Universes at `/mnt/univ`.
+- **Execution Plane (Native Linux):** Executes unmodified Linux ELF binaries inside kernel namespaces (`CLONE_NEWNET` air-gapped by default with `--net host` opt-in), dropped Linux capabilities, `PR_SET_NO_NEW_PRIVS`, pure-Go `seccomp-bpf` (`arm64` & `amd64`), `cgroups v2` accounting, and hermetic `overlayfs` + `pivot_root`.
+- **Package Database (`internal/pkg`):** Pulls OCI image layers directly over HTTPS (`planb pull`) into `/var/db/planb/pkg/<pkg>/` with no Docker daemon.
+- **Standalone Packing (`internal/pack`):** Bundles a Universe rootfs and entrypoint into a single self-booting executable (`PLANBPK1`).
 
-## Build & Test
+## Install & Build
 
 ```bash
-# Run full unit & integration test suite
-go test -v -race ./...
+# Install CLI directly
+go install github.com/mustafa-naeem-iq/planb/cmd/planb@latest
 
-# Build for local host
-go build -o bin/planb ./cmd/planb
+# Run full test suite
+go test -race ./...
 
-# Cross-compile static binary for Linux ARM64 (e.g., Lima VM on Apple Silicon)
+# Cross-compile static Linux binaries
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/planb-linux-arm64 ./cmd/planb
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/planb-linux-amd64 ./cmd/planb
 ```
 
-## Quick Demo (Recursive `planb open` + Inherited Package RootFS)
+## Usage
+
+### Pull, Serve & Recursive `planb open`
 
 ```bash
-# Pull Alpine directly into /var/db/planb/pkg/alpine
-sudo ./bin/planb-linux-arm64 pull --as alpine alpine:latest
+# Pull an OCI rootfs into /var/db/planb/pkg/alpine
+sudo planb pull --as alpine alpine:latest
 
 # Serve root Universe on /srv/planb
-sudo ./bin/planb-linux-arm64 serve --name root &
+sudo planb serve --name root &
 
 # Open a networked Universe (--net host) or air-gapped sandbox (default --net none)
-sudo ./bin/planb-linux-arm64 open --pkg alpine --net host uni1
+sudo planb open --pkg alpine --net host uni1
 
-# Inside uni1 (/mnt/univ), install any tool (e.g., apk add nano) and open it in an air-gapped child Universe:
-apk add --no-cache nano
-planb open nano
+# Inside uni1, spawn a child Universe inheriting uni1's rootfs
+planb open /bin/sh
 ```
 
-## Folder-as-Universe Dev Container (`planb init`)
+### Folder-as-Universe (`planb init`)
 
 ```bash
-# Make the current project directory the persistent Universe '/' (app files under /app)
-mkdir my-app && cd my-app
-sudo ./bin/planb-linux-arm64 init --pkg alpine --net host
-sudo ./bin/planb-linux-arm64 open .
-
-# Pack any Universe / project (or entrypoint inside it) into one standalone self-booting executable
-sudo ./bin/planb-linux-arm64 pack ./app/myapp -o ./myapp-bin
+mkdir myapp && cd myapp
+sudo planb init --pkg alpine --net host
+sudo planb open .
 ```
+
+### Standalone Binaries (`planb pack` & `planb open <binary>`)
+
+```bash
+# Pack a project / entrypoint into a single standalone executable
+sudo planb pack ~/myapp/app/myapp -o ./myapp-univ --net none
+
+# Run the packed entrypoint directly inside its isolated Universe
+sudo ./myapp-univ
+
+# Open an interactive /bin/sh inside any packed binary
+sudo planb open ./myapp-univ
+```
+
+## License
+
+[MIT](LICENSE)

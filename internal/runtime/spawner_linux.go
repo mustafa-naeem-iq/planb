@@ -15,9 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"planb/internal/fs9p"
-	"planb/internal/pkg"
-	"planb/internal/universe"
+	"github.com/mustafa-naeem-iq/planb/internal/fs9p"
+	"github.com/mustafa-naeem-iq/planb/internal/pkg"
+	"github.com/mustafa-naeem-iq/planb/internal/universe"
 )
 
 // LinuxSpawner spawns Universes inside isolated Linux namespaces with accounting-only

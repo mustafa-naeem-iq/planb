@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"planb/internal/fs9p"
-	"planb/internal/universe"
+	"github.com/mustafa-naeem-iq/planb/internal/fs9p"
+	"github.com/mustafa-naeem-iq/planb/internal/universe"
 )
 
 type fakeUsageSpawner struct {

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"planb/internal/universe"
+	"github.com/mustafa-naeem-iq/planb/internal/universe"
 )
 
 var ErrLinuxRequired = errors.New("runtime: real namespace/cgroup isolation requires Linux (use --dry-run on macOS to explore the 9P universe tree)")

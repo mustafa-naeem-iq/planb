@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"planb/internal/pkg"
+	"github.com/mustafa-naeem-iq/planb/internal/pkg"
 )
 
 const (

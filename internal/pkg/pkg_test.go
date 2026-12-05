@@ -16,7 +16,7 @@ import (
 	"strings"
 	"testing"
 
-	"planb/internal/pkg"
+	"github.com/mustafa-naeem-iq/planb/internal/pkg"
 )
 
 type tarEntry struct {

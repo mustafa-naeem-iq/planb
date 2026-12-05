@@ -16,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"planb/internal/fs9p"
-	"planb/internal/pack"
-	"planb/internal/pkg"
-	"planb/internal/runtime"
-	"planb/internal/universe"
+	"github.com/mustafa-naeem-iq/planb/internal/fs9p"
+	"github.com/mustafa-naeem-iq/planb/internal/pack"
+	"github.com/mustafa-naeem-iq/planb/internal/pkg"
+	"github.com/mustafa-naeem-iq/planb/internal/runtime"
+	"github.com/mustafa-naeem-iq/planb/internal/universe"
 )
 
 const (

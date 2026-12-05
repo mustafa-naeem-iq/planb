@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"planb/internal/runtime"
+	"github.com/mustafa-naeem-iq/planb/internal/runtime"
 )
 
 func TestAttachCgroupAndReadUsage(t *testing.T) {

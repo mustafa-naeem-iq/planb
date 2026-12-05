@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"planb/internal/runtime"
+	"github.com/mustafa-naeem-iq/planb/internal/runtime"
 )
 
 func TestBuildEnterArgs(t *testing.T) {

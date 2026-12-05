@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"planb/internal/universe"
+	"github.com/mustafa-naeem-iq/planb/internal/universe"
 )
 
 type syncBuffer struct {
