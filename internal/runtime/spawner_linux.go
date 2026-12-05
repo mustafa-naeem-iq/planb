@@ -366,6 +366,9 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, com
 			_ = os.Setenv("HOME", "/root")
 		}
 	}
+	if os.Getenv("TERM") == "" {
+		_ = os.Setenv("TERM", "xterm-256color")
+	}
 
 	if err := os.MkdirAll("/proc", 0555); err == nil {
 		_ = syscall.Mount("proc", "/proc", "proc", 0, "")
