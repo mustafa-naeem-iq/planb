@@ -41,13 +41,12 @@ sudo planb open --pkg alpine uni1
 planb open /bin/sh
 ```
 
-### Folder-as-Universe (`planb open` / `planb init`)
-
-`planb init` is an alias for `planb open`: opening any uninitialized directory auto-initializes `.planb` + `app/` and opens it immediately.
+### Folder-as-Universe (`planb init`)
 
 ```bash
 mkdir myapp && cd myapp
-sudo planb open --pkg alpine     # or: sudo planb init --pkg alpine
+sudo planb init --pkg alpine
+sudo planb open .
 ```
 
 ### Standalone Binaries (`planb pack` & `planb open <binary>`)

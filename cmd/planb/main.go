@@ -67,9 +67,9 @@ func main() {
 	case "write":
 		err = cmdWrite(os.Args[2:])
 	case "open":
-		err = cmdOpen(os.Args[2:], false)
+		err = cmdOpen(os.Args[2:])
 	case "init":
-		err = cmdOpen(os.Args[2:], true)
+		err = cmdInit(os.Args[2:])
 	case "pack":
 		err = cmdPack(os.Args[2:])
 	case "enter":
@@ -94,8 +94,12 @@ Usage:
   planb serve [--name root] [--srv /srv/planb] [--pkgdir /var/db/planb/pkg] [--run /var/run/planb] [--dry-run] [--rootless]
   planb pull  [--pkgdir /var/db/planb/pkg] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb pkg   [--pkgdir /var/db/planb/pkg]
-  planb open  [--srv /srv/planb] [--pkg alpine] [--net host|none] [--name <name>] [--upper <dir>] [universe-or-dir-or-bin] [-- cmd...]
-  planb init  (alias for 'planb open': auto-initializes uninitialized dirs and opens immediately)
+  planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
+  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net none|host] [--stub <bin>] [--name <name>] <dir-or-entrypoint> [-- cmd-or-args...]
+  planb ls    [--srv /srv/planb] <path>
+  planb cat   [--srv /srv/planb] <path>
+  planb write [--srv /srv/planb] <path> <text...>
+  planb open  [--srv /srv/planb] [--pkg <name>] [--net none|host] [--upper <dir>] <universe-or-dir-or-bin> [-- cmd...]
   planb enter [--srv /srv/planb] <universe-path> [cmd...]`)
 }
 
@@ -422,81 +426,38 @@ func loadProjectConfig(dir string) (projectConfig, error) {
 	return cfg, nil
 }
 
-func initProjectDir(dir, name, pkgName, netMode string) (projectConfig, error) {
-	if netMode == "" {
-		netMode = "host"
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	pkg := fs.String("pkg", "alpine", "base package name from store")
+	netMode := fs.String("net", "host", "default network mode (host or none)")
+	name := fs.String("name", "", "universe name (defaults to directory basename)")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	if netMode != "none" && netMode != "host" {
-		return projectConfig{}, fmt.Errorf("invalid --net %q (want host or none)", netMode)
+	if *netMode != "none" && *netMode != "host" {
+		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
 	}
-	if pkgName == "" {
-		pkgName = "alpine"
+	if *pkg == "" {
+		return fmt.Errorf("--pkg must not be empty")
+	}
+	dir := "."
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
 	}
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return projectConfig{}, err
+		return err
 	}
-	if absDir == "/" {
-		return projectConfig{}, fmt.Errorf("refusing to initialize filesystem root %q as a universe", absDir)
-	}
-	uniName := name
+	uniName := *name
 	if uniName == "" {
 		uniName = filepath.Base(absDir)
 	}
-	if err := writeProjectConfig(absDir, uniName, pkgName, netMode); err != nil {
-		return projectConfig{}, err
+	if err := writeProjectConfig(absDir, uniName, *pkg, *netMode); err != nil {
+		return err
 	}
-	fmt.Fprintf(os.Stderr, "planb: initialized universe root %s (name=%s pkg=%s net=%s app=%s)\n",
-		absDir, uniName, pkgName, netMode, filepath.Join(absDir, "app"))
-	return projectConfig{
-		Name: uniName,
-		Pkg:  pkgName,
-		Net:  netMode,
-		Dir:  absDir,
-	}, nil
-}
-
-func shouldAutoInitDir(rawTarget string, explicitInit bool) bool {
-	if rawTarget == "" || strings.HasPrefix(rawTarget, "/sub/") {
-		return false
-	}
-	if info, err := os.Stat(rawTarget); err == nil {
-		return info.IsDir()
-	}
-	if strings.HasPrefix(rawTarget, "./") || strings.HasPrefix(rawTarget, "../") {
-		return true
-	}
-	return explicitInit
-}
-
-func splitFlagsAndTail(args []string, known map[string]bool) ([]string, []string) {
-	rawHead := args
-	var cmdTail []string
-	for i, a := range args {
-		if a == "--" {
-			rawHead = args[:i]
-			cmdTail = args[i+1:]
-			break
-		}
-	}
-	var flagArgs, posArgs []string
-	for i := 0; i < len(rawHead); i++ {
-		a := rawHead[i]
-		if strings.HasPrefix(a, "-") && a != "-" {
-			name := strings.TrimLeft(a, "-")
-			key, _, hasEq := strings.Cut(name, "=")
-			if known == nil || known[key] {
-				flagArgs = append(flagArgs, a)
-				if !hasEq && i+1 < len(rawHead) {
-					i++
-					flagArgs = append(flagArgs, rawHead[i])
-				}
-				continue
-			}
-		}
-		posArgs = append(posArgs, a)
-	}
-	return append(flagArgs, posArgs...), cmdTail
+	fmt.Printf("planb: initialized universe root %s (name=%s pkg=%s net=%s app=%s)\n",
+		absDir, uniName, *pkg, *netMode, filepath.Join(absDir, "app"))
+	return nil
 }
 
 func buildSpawnLine(name, pkg, netMode, upperDir string, command []string) string {
@@ -572,17 +533,13 @@ func waitNeedSpawn(readStatus func() ([]byte, error)) bool {
 	return true
 }
 
-func cmdOpen(args []string, explicitInit bool) error {
-	openFlags := map[string]bool{"srv": true, "pkg": true, "net": true, "upper": true, "name": true}
-	parseArgs, cmdTail := splitFlagsAndTail(args, openFlags)
-
+func cmdOpen(args []string) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	srvPath := fs.String("srv", defaultSrvPath, "9P2000 Unix service path")
 	pkgName := fs.String("pkg", "", "optional package name for new universe")
 	netMode := fs.String("net", "host", "network mode: host (default) or none (air-gapped CLONE_NEWNET)")
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir (universe filesystem root)")
-	uniName := fs.String("name", "", "universe name when initializing a project directory")
-	if err := fs.Parse(parseArgs); err != nil {
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
@@ -592,25 +549,22 @@ func cmdOpen(args []string, explicitInit bool) error {
 
 	if fs.NArg() == 0 {
 		if !inUniverse() {
-			rawTarget = "."
-		} else {
-			return fmt.Errorf("usage: planb open [--srv path] [--pkg name] [--net host|none] [--upper dir] <universe-or-dir-or-bin> [-- cmd...]")
+			if _, err := os.Stat(".planb"); err == nil {
+				rawTarget = "."
+			}
+		}
+		if rawTarget == "" {
+			return fmt.Errorf("usage: planb open [--srv path] [--pkg name] [--net none|host] [--upper dir] <universe-or-dir-or-bin> [-- cmd...]")
 		}
 	} else {
 		rawTarget = fs.Arg(0)
 		extra = fs.Args()[1:]
 	}
-	if len(cmdTail) > 0 {
-		extra = append(extra, append([]string{"--"}, cmdTail...)...)
-	}
 
 	if !inUniverse() {
-		applyProject := func(cfg projectConfig) {
+		if cfg, err := loadProjectConfig(rawTarget); err == nil {
 			rawTarget = cfg.Name
 			isProjectOpen = true
-			if flagProvided(fs, "name") && *uniName != "" {
-				rawTarget = *uniName
-			}
 			if !flagProvided(fs, "pkg") {
 				*pkgName = cfg.Pkg
 			}
@@ -620,9 +574,6 @@ func cmdOpen(args []string, explicitInit bool) error {
 			if !flagProvided(fs, "upper") {
 				*upperDir = cfg.Dir
 			}
-		}
-		if cfg, err := loadProjectConfig(rawTarget); err == nil {
-			applyProject(cfg)
 		} else if binPath, info, ok := resolvePackedTarget(rawTarget); ok {
 			if flagProvided(fs, "net") {
 				if *netMode != "none" && *netMode != "host" {
@@ -638,12 +589,6 @@ func cmdOpen(args []string, explicitInit bool) error {
 				cmd = []string{"/bin/sh"}
 			}
 			return runPackedCommand(binPath, info, cmd)
-		} else if shouldAutoInitDir(rawTarget, explicitInit) {
-			cfg, ierr := initProjectDir(rawTarget, *uniName, *pkgName, *netMode)
-			if ierr != nil {
-				return ierr
-			}
-			applyProject(cfg)
 		}
 	}
 
@@ -827,6 +772,32 @@ func cmdInitChild(args []string) error {
 	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *overlayWork, *chdir, *uniSock, *selfBin, *netMode, fs.Args())
 }
 
+func splitPackArgs(args []string) ([]string, []string) {
+	rawHead := args
+	var cmdTail []string
+	for i, a := range args {
+		if a == "--" {
+			rawHead = args[:i]
+			cmdTail = args[i+1:]
+			break
+		}
+	}
+	var flagArgs, posArgs []string
+	for i := 0; i < len(rawHead); i++ {
+		a := rawHead[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && i+1 < len(rawHead) {
+				i++
+				flagArgs = append(flagArgs, rawHead[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	return append(flagArgs, posArgs...), cmdTail
+}
+
 func findProjectRoot(startDir string) (projectConfig, bool) {
 	cur := filepath.Clean(startDir)
 	for {
@@ -849,7 +820,7 @@ func defaultPackOutput(base string) string {
 }
 
 func cmdPack(args []string) error {
-	parseArgs, cmdTail := splitFlagsAndTail(args, nil)
+	parseArgs, cmdTail := splitPackArgs(args)
 
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
 	outPath := fs.String("o", "", "output packed binary path")

@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/mustafa-naeem-iq/planb/internal/pack"
@@ -11,8 +10,8 @@ import (
 
 func TestInitAndProjectConfig(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "rails-app")
-	if _, err := initProjectDir(dir, "", "alpine", "host"); err != nil {
-		t.Fatalf("initProjectDir failed: %v", err)
+	if err := cmdInit([]string{"--pkg", "alpine", "--net", "host", dir}); err != nil {
+		t.Fatalf("cmdInit failed: %v", err)
 	}
 
 	if info, err := os.Stat(filepath.Join(dir, "app")); err != nil || !info.IsDir() {
@@ -45,7 +44,7 @@ func TestCmdPackPositionalDirBeforeFlags(t *testing.T) {
 	}
 
 	proj := filepath.Join(tmp, "myapp")
-	if _, err := initProjectDir(proj, "", "alpine", "none"); err != nil {
+	if err := cmdInit([]string{"--pkg", "alpine", "--net", "none", proj}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(proj, "app/run"), []byte("ok\n"), 0755); err != nil {
@@ -86,7 +85,7 @@ func TestCmdPackEntrypointSymlink(t *testing.T) {
 	}
 
 	proj := filepath.Join(tmp, "myapp2")
-	if _, err := initProjectDir(proj, "", "ubuntu", "host"); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--net", "host", proj}); err != nil {
 		t.Fatal(err)
 	}
 	// Host-dangling symlink pointing inside the Universe's /usr/bin/neofetch
@@ -162,7 +161,7 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 
 	// Default init (--net omitted -> host) + entrypoint inside myapp2 packs as ./myapp2.univ
 	proj := filepath.Join(tmp, "myapp2")
-	if _, err := initProjectDir(proj, "", "ubuntu", ""); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", proj}); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadProjectConfig(proj)
@@ -197,7 +196,7 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 	}
 
 	proj2 := filepath.Join(tmp, "myapp")
-	if _, err := initProjectDir(proj2, "", "ubuntu", ""); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", proj2}); err != nil {
 		t.Fatal(err)
 	}
 	if err := cmdPack([]string{proj2, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
@@ -206,39 +205,5 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 	projOut := filepath.Join(workDir, "myapp.univ")
 	if info, ok, err := pack.Inspect(projOut); err != nil || !ok || info.Manifest.Name != "myapp" || info.Manifest.Net != "host" || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/bin/sh" {
 		t.Fatalf("expected valid myapp.univ at %s: ok=%v err=%v manifest=%+v", projOut, ok, err, info.Manifest)
-	}
-}
-
-func TestShouldAutoInitDirAndInitGuard(t *testing.T) {
-	tmp := t.TempDir()
-	t.Chdir(tmp)
-
-	if !shouldAutoInitDir(".", false) {
-		t.Fatalf("expected shouldAutoInitDir(\".\", false) == true")
-	}
-	if !shouldAutoInitDir(tmp, false) {
-		t.Fatalf("expected shouldAutoInitDir(existingDir, false) == true")
-	}
-	if !shouldAutoInitDir("./newapp", false) || !shouldAutoInitDir("../sibling", false) {
-		t.Fatalf("expected relative new dir paths to auto-init")
-	}
-	if shouldAutoInitDir("uni1", false) {
-		t.Fatalf("expected non-existent bare name uni1 not to auto-init under open")
-	}
-	if !shouldAutoInitDir("uni1", true) {
-		t.Fatalf("expected non-existent bare name uni1 to auto-init under explicit init alias")
-	}
-	if shouldAutoInitDir("/sub/uni1", false) || shouldAutoInitDir("/sub/uni1", true) {
-		t.Fatalf("expected 9P /sub path not to auto-init")
-	}
-
-	if _, err := initProjectDir("/", "", "alpine", "host"); err == nil {
-		t.Fatalf("expected initProjectDir(\"/\", ...) to refuse root")
-	}
-
-	openFlags := map[string]bool{"srv": true, "pkg": true, "net": true, "upper": true, "name": true}
-	head, tail := splitFlagsAndTail([]string{".", "--pkg", "ubuntu", "--", "ls", "-la"}, openFlags)
-	if !reflect.DeepEqual(head, []string{"--pkg", "ubuntu", "."}) || !reflect.DeepEqual(tail, []string{"ls", "-la"}) {
-		t.Fatalf("splitFlagsAndTail = (%#v, %#v)", head, tail)
 	}
 }
