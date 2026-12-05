@@ -52,14 +52,14 @@ sudo planb open .
 ### Standalone Binaries (`planb pack` & `planb open <binary>`)
 
 ```bash
-# Pack a project / entrypoint into a single standalone executable
-sudo planb pack ~/myapp/app/myapp -o ./myapp-univ --net none
+# Pack a project / entrypoint into a standalone executable (defaults to ./<name>.univ)
+sudo planb pack ~/myapp/app/myapp --net none
 
 # Run the packed entrypoint directly inside its isolated Universe
-sudo ./myapp-univ
+sudo ./myapp.univ
 
 # Open an interactive /bin/sh inside any packed binary
-sudo planb open ./myapp-univ
+sudo planb open ./myapp.univ
 ```
 
 ## License

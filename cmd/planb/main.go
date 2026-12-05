@@ -812,6 +812,13 @@ func findProjectRoot(startDir string) (projectConfig, bool) {
 	}
 }
 
+func defaultPackOutput(base string) string {
+	if !strings.HasSuffix(base, ".univ") {
+		base += ".univ"
+	}
+	return "./" + base
+}
+
 func cmdPack(args []string) error {
 	parseArgs, cmdTail := splitPackArgs(args)
 
@@ -860,7 +867,7 @@ func cmdPack(args []string) error {
 				return rerr
 			}
 			inferredCmd = "/" + filepath.ToSlash(rel)
-			defaultOut = "./" + filepath.Base(absArg)
+			defaultOut = defaultPackOutput(filepath.Base(absArg))
 			applyCfg(cfg)
 		} else if cfg, err := loadProjectConfig(absArg); err == nil {
 			applyCfg(cfg)
@@ -918,7 +925,7 @@ func cmdPack(args []string) error {
 		if defaultOut != "" {
 			out = defaultOut
 		} else {
-			out = "./" + *name
+			out = defaultPackOutput(*name)
 		}
 	}
 	var cmd []string

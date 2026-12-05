@@ -144,3 +144,54 @@ func TestResolvePackedTarget(t *testing.T) {
 		t.Fatalf("resolvePackedTarget(%q) = (%q, %+v, %v)", packed, gotPath, gotInfo.Manifest, ok)
 	}
 }
+
+func TestCmdPackDefaultUnivExtension(t *testing.T) {
+	if got := defaultPackOutput("foo.univ"); got != "./foo.univ" {
+		t.Fatalf("defaultPackOutput(\"foo.univ\") = %q, want ./foo.univ", got)
+	}
+
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "pkgdb")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "ubuntu/usr/bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "ubuntu/usr/bin/neofetch"), []byte("#!/bin/sh\necho neo\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	proj := filepath.Join(tmp, "myapp2")
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--net", "host", proj}); err != nil {
+		t.Fatal(err)
+	}
+	entryLink := filepath.Join(proj, "app/neofetch")
+	if err := os.Symlink("/usr/bin/neofetch", entryLink); err != nil {
+		t.Fatal(err)
+	}
+
+	stub := filepath.Join(tmp, "stub")
+	if err := os.WriteFile(stub, []byte("STUB"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := filepath.Join(tmp, "out")
+	if err := os.MkdirAll(workDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workDir)
+
+	if err := cmdPack([]string{entryLink, "--pkgdir", pkgDir, "--stub", stub, "--net", "none"}); err != nil {
+		t.Fatalf("cmdPack entrypoint without -o failed: %v", err)
+	}
+	entryOut := filepath.Join(workDir, "neofetch.univ")
+	if info, ok, err := pack.Inspect(entryOut); err != nil || !ok || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/app/neofetch" {
+		t.Fatalf("expected valid neofetch.univ at %s: ok=%v err=%v manifest=%+v", entryOut, ok, err, info.Manifest)
+	}
+
+	if err := cmdPack([]string{proj, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
+		t.Fatalf("cmdPack project dir without -o failed: %v", err)
+	}
+	projOut := filepath.Join(workDir, "myapp2.univ")
+	if info, ok, err := pack.Inspect(projOut); err != nil || !ok || info.Manifest.Name != "myapp2" {
+		t.Fatalf("expected valid myapp2.univ at %s: ok=%v err=%v manifest=%+v", projOut, ok, err, info.Manifest)
+	}
+}
