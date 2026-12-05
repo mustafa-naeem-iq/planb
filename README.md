@@ -43,6 +43,8 @@ planb open /bin/sh
 
 ### Folder-as-Universe (`planb init`)
 
+`planb init` materializes a complete, self-contained base userspace into your folder alongside `app/`:
+
 ```bash
 mkdir myapp && cd myapp
 sudo planb init --pkg alpine

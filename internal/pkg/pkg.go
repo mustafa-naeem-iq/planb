@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -281,6 +282,111 @@ func clearDirContents(dir string) error {
 	}
 	for _, e := range entries {
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CopyRootFS recursively copies a package rootfs tree (src) into dst, preserving regular
+// file contents, symlinks (without dereferencing), and POSIX permission/special bits.
+func CopyRootFS(src, dst string) error {
+	absSrc, err := filepath.Abs(src)
+	if err != nil {
+		return err
+	}
+	absDst, err := filepath.Abs(dst)
+	if err != nil {
+		return err
+	}
+	srcInfo, err := os.Stat(absSrc)
+	if err != nil {
+		return err
+	}
+	if !srcInfo.IsDir() {
+		return fmt.Errorf("pkg: source rootfs %s is not a directory", absSrc)
+	}
+	if err := os.MkdirAll(absDst, 0755); err != nil {
+		return err
+	}
+
+	type dirMode struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirModes []dirMode
+
+	err = filepath.WalkDir(absSrc, func(cur string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(absSrc, cur)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(absDst, rel)
+
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+
+		switch {
+		case mode&os.ModeSymlink != 0:
+			linkTarget, err := os.Readlink(cur)
+			if err != nil {
+				return err
+			}
+			_ = os.RemoveAll(target)
+			return os.Symlink(linkTarget, target)
+
+		case mode.IsDir():
+			if err := os.MkdirAll(target, 0755); err != nil {
+				return err
+			}
+			dirModes = append(dirModes, dirMode{path: target, mode: mode})
+			return nil
+
+		case mode.IsRegular():
+			if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			in, err := os.Open(cur)
+			if err != nil {
+				return err
+			}
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if err != nil {
+				_ = in.Close()
+				return err
+			}
+			_, copyErr := io.Copy(out, in)
+			closeErr := out.Close()
+			_ = in.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			return os.Chmod(target, mode)
+
+		default:
+			// Skip device nodes, FIFOs, and Unix sockets.
+			return nil
+		}
+	})
+	if err != nil {
+		return err
+	}
+
+	for i := len(dirModes) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirModes[i].path, dirModes[i].mode); err != nil {
 			return err
 		}
 	}

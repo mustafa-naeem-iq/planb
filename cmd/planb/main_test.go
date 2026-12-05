@@ -9,25 +9,49 @@ import (
 )
 
 func TestInitAndProjectConfig(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "rails-app")
-	if err := cmdInit([]string{"--pkg", "alpine", "--net", "host", dir}); err != nil {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "pkgdb")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "alpine/bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pkgDir, "alpine/tmp"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(pkgDir, "alpine/tmp"), os.ModeSticky|0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "alpine/bin/busybox"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("busybox", filepath.Join(pkgDir, "alpine/bin/sh")); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(tmp, "rails-app")
+	if err := cmdInit([]string{"--pkg", "alpine", "--pkgdir", pkgDir, "--net", "host", dir}); err != nil {
 		t.Fatalf("cmdInit failed: %v", err)
 	}
 
 	if info, err := os.Stat(filepath.Join(dir, "app")); err != nil || !info.IsDir() {
 		t.Fatalf("expected %s/app directory to exist, err=%v", dir, err)
 	}
+	if link, err := os.Readlink(filepath.Join(dir, "bin/sh")); err != nil || link != "busybox" {
+		t.Fatalf("expected full rootfs symlink bin/sh -> busybox, got %q (%v)", link, err)
+	}
+	if tmpInfo, err := os.Stat(filepath.Join(dir, "tmp")); err != nil || tmpInfo.Mode()&os.ModeSticky == 0 {
+		t.Fatalf("expected sticky bit on %s/tmp: info=%v err=%v", dir, tmpInfo, err)
+	}
 
 	cfg, err := loadProjectConfig(dir)
 	if err != nil {
 		t.Fatalf("loadProjectConfig failed: %v", err)
 	}
-	if cfg.Name != "rails-app" || cfg.Pkg != "alpine" || cfg.Net != "host" || cfg.Dir != dir {
+	if cfg.Name != "rails-app" || cfg.Pkg != "alpine" || cfg.Net != "host" || cfg.Mode != "full" || cfg.Dir != dir {
 		t.Fatalf("unexpected projectConfig: %+v", cfg)
 	}
 
-	line := buildSpawnLine(cfg.Name, cfg.Pkg, cfg.Net, cfg.Dir, []string{"/bin/sh"})
-	want := "spawn rails-app pkg=alpine upper=" + dir + " net=host cmd=/bin/sh\n"
+	line := buildSpawnLine(cfg.Name, "", cfg.Dir, cfg.Net, "", []string{"/bin/sh"})
+	want := "spawn rails-app rootfs=" + dir + " net=host cmd=/bin/sh\n"
 	if line != want {
 		t.Fatalf("buildSpawnLine = %q, want %q", line, want)
 	}
@@ -44,7 +68,7 @@ func TestCmdPackPositionalDirBeforeFlags(t *testing.T) {
 	}
 
 	proj := filepath.Join(tmp, "myapp")
-	if err := cmdInit([]string{"--pkg", "alpine", "--net", "none", proj}); err != nil {
+	if err := cmdInit([]string{"--pkg", "alpine", "--pkgdir", pkgDir, "--net", "none", proj}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(proj, "app/run"), []byte("ok\n"), 0755); err != nil {
@@ -85,7 +109,7 @@ func TestCmdPackEntrypointSymlink(t *testing.T) {
 	}
 
 	proj := filepath.Join(tmp, "myapp2")
-	if err := cmdInit([]string{"--pkg", "ubuntu", "--net", "host", proj}); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--pkgdir", pkgDir, "--net", "host", proj}); err != nil {
 		t.Fatal(err)
 	}
 	// Host-dangling symlink pointing inside the Universe's /usr/bin/neofetch
@@ -161,15 +185,15 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 
 	// Default init (--net omitted -> host) + entrypoint inside myapp2 packs as ./myapp2.univ
 	proj := filepath.Join(tmp, "myapp2")
-	if err := cmdInit([]string{"--pkg", "ubuntu", proj}); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--pkgdir", pkgDir, proj}); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadProjectConfig(proj)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Net != "host" {
-		t.Fatalf("default init cfg.Net = %q, want host", cfg.Net)
+	if cfg.Net != "host" || cfg.Mode != "full" {
+		t.Fatalf("default init cfg = %+v, want Net=host Mode=full", cfg)
 	}
 	entryLink := filepath.Join(proj, "app/neofetch")
 	if err := os.Symlink("/usr/bin/neofetch", entryLink); err != nil {
@@ -196,11 +220,15 @@ func TestCmdPackDefaultUnivExtension(t *testing.T) {
 	}
 
 	proj2 := filepath.Join(tmp, "myapp")
-	if err := cmdInit([]string{"--pkg", "ubuntu", proj2}); err != nil {
+	if err := cmdInit([]string{"--pkg", "ubuntu", "--pkgdir", pkgDir, proj2}); err != nil {
+		t.Fatal(err)
+	}
+	// Remove pkgDir completely to prove mode=full project packs self-sufficiently without pkg DB!
+	if err := os.RemoveAll(pkgDir); err != nil {
 		t.Fatal(err)
 	}
 	if err := cmdPack([]string{proj2, "--pkgdir", pkgDir, "--stub", stub}); err != nil {
-		t.Fatalf("cmdPack project dir without -o failed: %v", err)
+		t.Fatalf("cmdPack full project dir without pkgDB failed: %v", err)
 	}
 	projOut := filepath.Join(workDir, "myapp.univ")
 	if info, ok, err := pack.Inspect(projOut); err != nil || !ok || info.Manifest.Name != "myapp" || info.Manifest.Net != "host" || len(info.Manifest.Command) != 1 || info.Manifest.Command[0] != "/bin/sh" {

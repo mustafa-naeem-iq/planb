@@ -273,3 +273,62 @@ func TestPullOCIMockRegistry(t *testing.T) {
 		t.Fatalf("expected no partial package left at %s", badDest)
 	}
 }
+
+func TestCopyRootFS(t *testing.T) {
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+
+	if err := os.MkdirAll(filepath.Join(src, "usr/bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "tmp"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "ro/nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "usr/bin/app"), []byte("hello"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "ro/nested/data"), []byte("locked"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../usr/bin/app", filepath.Join(src, "usr/app-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/missing/target", filepath.Join(src, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(src, "tmp"), os.ModeSticky|0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(src, "ro"), 0555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(filepath.Join(src, "ro"), 0755) }()
+
+	if err := pkg.CopyRootFS(src, dst); err != nil {
+		t.Fatalf("CopyRootFS failed: %v", err)
+	}
+	defer func() { _ = os.Chmod(filepath.Join(dst, "ro"), 0755) }()
+
+	got, err := os.ReadFile(filepath.Join(dst, "usr/bin/app"))
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("copied file mismatch: %q (%v)", string(got), err)
+	}
+	if link, err := os.Readlink(filepath.Join(dst, "usr/app-link")); err != nil || link != "../usr/bin/app" {
+		t.Fatalf("symlink mismatch: %q (%v)", link, err)
+	}
+	if link, err := os.Readlink(filepath.Join(dst, "dangling")); err != nil || link != "/missing/target" {
+		t.Fatalf("dangling symlink mismatch: %q (%v)", link, err)
+	}
+	tmpInfo, err := os.Stat(filepath.Join(dst, "tmp"))
+	if err != nil || tmpInfo.Mode()&os.ModeSticky == 0 || tmpInfo.Mode().Perm() != 0777 {
+		t.Fatalf("tmp mode = %v (%04o), want 1777", tmpInfo.Mode(), tmpInfo.Mode().Perm())
+	}
+	roInfo, err := os.Stat(filepath.Join(dst, "ro"))
+	if err != nil || roInfo.Mode().Perm() != 0555 {
+		t.Fatalf("ro mode = %04o, want 0555", roInfo.Mode().Perm())
+	}
+}

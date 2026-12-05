@@ -213,6 +213,8 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		}
 		pkgLowerFlag = FormatLowerDirs(lowers)
 		s.setLayers(spec.CgroupPath, StackLowerDirs(upper, lowers))
+	} else if spec.RootFS != "" {
+		s.setLayers(spec.CgroupPath, []string{spec.RootFS})
 	}
 
 	var uniListener net.Listener
@@ -463,7 +465,7 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, chdir
 		}
 		if chdir != "" {
 			_ = os.Chdir(chdir)
-		} else if upperDir != "" {
+		} else if upperDir != "" || rootFS != "" {
 			if info, err := os.Stat("/app"); err == nil && info.IsDir() {
 				_ = os.Chdir("/app")
 			}

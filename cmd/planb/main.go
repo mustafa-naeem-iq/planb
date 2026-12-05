@@ -94,8 +94,8 @@ Usage:
   planb serve [--name root] [--srv /srv/planb] [--pkgdir /var/db/planb/pkg] [--run /var/run/planb] [--dry-run] [--rootless]
   planb pull  [--pkgdir /var/db/planb/pkg] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb pkg   [--pkgdir /var/db/planb/pkg]
-  planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
-  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net none|host] [--stub <bin>] [--name <name>] <dir-or-entrypoint> [-- cmd-or-args...]
+  planb init  [--pkg alpine] [--pkgdir /var/db/planb/pkg] [--net host|none] [--name <name>] [dir]
+  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net host|none] [--stub <bin>] [--name <name>] <dir-or-entrypoint> [-- cmd-or-args...]
   planb ls    [--srv /srv/planb] <path>
   planb cat   [--srv /srv/planb] <path>
   planb write [--srv /srv/planb] <path> <text...>
@@ -383,14 +383,18 @@ type projectConfig struct {
 	Name string
 	Pkg  string
 	Net  string
+	Mode string
 	Dir  string
 }
 
-func writeProjectConfig(dir, name, pkg, netMode string) error {
+func writeProjectConfig(dir, name, pkgName, netMode, mode string) error {
 	if err := os.MkdirAll(filepath.Join(dir, "app"), 0755); err != nil {
 		return err
 	}
-	content := fmt.Sprintf("name=%s\npkg=%s\nnet=%s\n", name, pkg, netMode)
+	content := fmt.Sprintf("name=%s\npkg=%s\nnet=%s\n", name, pkgName, netMode)
+	if mode != "" {
+		content += fmt.Sprintf("mode=%s\n", mode)
+	}
 	return os.WriteFile(filepath.Join(dir, ".planb"), []byte(content), 0644)
 }
 
@@ -421,23 +425,27 @@ func loadProjectConfig(dir string) (projectConfig, error) {
 			cfg.Pkg = v
 		case "net":
 			cfg.Net = v
+		case "mode":
+			cfg.Mode = v
 		}
 	}
 	return cfg, nil
 }
 
 func cmdInit(args []string) error {
+	parseArgs, _ := splitPackArgs(args)
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	pkg := fs.String("pkg", "alpine", "base package name from store")
+	pkgName := fs.String("pkg", "alpine", "base package name from database")
+	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
 	netMode := fs.String("net", "host", "default network mode (host or none)")
 	name := fs.String("name", "", "universe name (defaults to directory basename)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(parseArgs); err != nil {
 		return err
 	}
 	if *netMode != "none" && *netMode != "host" {
-		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
+		return fmt.Errorf("invalid --net %q (want host or none)", *netMode)
 	}
-	if *pkg == "" {
+	if *pkgName == "" {
 		return fmt.Errorf("--pkg must not be empty")
 	}
 	dir := "."
@@ -448,22 +456,40 @@ func cmdInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	if absDir == "/" {
+		return fmt.Errorf("refusing to initialize filesystem root %q", absDir)
+	}
 	uniName := *name
 	if uniName == "" {
 		uniName = filepath.Base(absDir)
 	}
-	if err := writeProjectConfig(absDir, uniName, *pkg, *netMode); err != nil {
+
+	db, err := pkg.New(*pkgDir)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("planb: initialized universe root %s (name=%s pkg=%s net=%s app=%s)\n",
-		absDir, uniName, *pkg, *netMode, filepath.Join(absDir, "app"))
+	srcRoot, err := db.Path(*pkgName)
+	if err != nil {
+		return err
+	}
+	if err := pkg.CopyRootFS(srcRoot, absDir); err != nil {
+		return err
+	}
+	if err := writeProjectConfig(absDir, uniName, *pkgName, *netMode, "full"); err != nil {
+		return err
+	}
+	fmt.Printf("planb: initialized universe root %s (name=%s pkg=%s net=%s mode=full app=%s)\n",
+		absDir, uniName, *pkgName, *netMode, filepath.Join(absDir, "app"))
 	return nil
 }
 
-func buildSpawnLine(name, pkg, netMode, upperDir string, command []string) string {
+func buildSpawnLine(name, pkg, rootFS, netMode, upperDir string, command []string) string {
 	parts := []string{"spawn", name}
 	if pkg != "" {
 		parts = append(parts, "pkg="+pkg)
+	}
+	if rootFS != "" {
+		parts = append(parts, "rootfs="+quoteCtlArg(rootFS))
 	}
 	if upperDir != "" {
 		parts = append(parts, "upper="+quoteCtlArg(upperDir))
@@ -550,7 +576,7 @@ func cmdOpen(args []string) error {
 		return err
 	}
 
-	var rawTarget string
+	var rawTarget, rootFS string
 	var extra []string
 	var isProjectOpen bool
 
@@ -572,14 +598,18 @@ func cmdOpen(args []string) error {
 		if cfg, err := loadProjectConfig(rawTarget); err == nil {
 			rawTarget = cfg.Name
 			isProjectOpen = true
-			if !flagProvided(fs, "pkg") {
-				*pkgName = cfg.Pkg
-			}
 			if !flagProvided(fs, "net") {
 				*netMode = cfg.Net
 			}
-			if !flagProvided(fs, "upper") {
-				*upperDir = cfg.Dir
+			if cfg.Mode == "full" && !flagProvided(fs, "pkg") && !flagProvided(fs, "upper") {
+				rootFS = cfg.Dir
+			} else {
+				if !flagProvided(fs, "pkg") {
+					*pkgName = cfg.Pkg
+				}
+				if !flagProvided(fs, "upper") {
+					*upperDir = cfg.Dir
+				}
 			}
 		} else if binPath, info, ok := resolvePackedTarget(rawTarget); ok {
 			if flagProvided(fs, "net") {
@@ -650,7 +680,7 @@ func cmdOpen(args []string) error {
 		statusPath := filepath.Join(localDir, "status")
 		if waitNeedSpawn(func() ([]byte, error) { return os.ReadFile(statusPath) }) {
 			cmd := openCmd()
-			line := buildSpawnLine(shortName, *pkgName, *netMode, *upperDir, cmd)
+			line := buildSpawnLine(shortName, *pkgName, rootFS, *netMode, *upperDir, cmd)
 			if err := os.WriteFile(universeLocalPath(parentCtl), []byte(line), 0666); err != nil {
 				return err
 			}
@@ -686,7 +716,7 @@ func cmdOpen(args []string) error {
 	}
 	if waitNeedSpawn(func() ([]byte, error) { return ctrlCli.ReadFile(target + "/status") }) {
 		cmd := openCmd()
-		line := buildSpawnLine(shortName, *pkgName, *netMode, *upperDir, cmd)
+		line := buildSpawnLine(shortName, *pkgName, rootFS, *netMode, *upperDir, cmd)
 		if werr := ctrlCli.WriteFile(parentCtl, []byte(line)); werr != nil {
 			_ = ctrlCli.Close()
 			return werr
@@ -857,7 +887,7 @@ func cmdPack(args []string) error {
 			if !flagProvided(fs, "name") {
 				*name = cfg.Name
 			}
-			if !flagProvided(fs, "pkg") {
+			if !flagProvided(fs, "pkg") && cfg.Mode != "full" {
 				*pkgName = cfg.Pkg
 			}
 			if !flagProvided(fs, "net") {
