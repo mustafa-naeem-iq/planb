@@ -11,7 +11,7 @@ func BuildEnterArgs(pid int, command []string) []string {
 	if len(command) == 0 {
 		command = []string{"/bin/sh"}
 	}
-	args := []string{"-t", strconv.Itoa(pid), "-m", "-u", "-i", "-p"}
+	args := []string{"-t", strconv.Itoa(pid), "-m", "-u", "-i", "-p", "-n"}
 	args = append(args, command...)
 	return args
 }

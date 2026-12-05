@@ -10,13 +10,13 @@ import (
 
 func TestBuildEnterArgs(t *testing.T) {
 	gotDefault := runtime.BuildEnterArgs(2391, nil)
-	wantDefault := []string{"-t", "2391", "-m", "-u", "-i", "-p", "/bin/sh"}
+	wantDefault := []string{"-t", "2391", "-m", "-u", "-i", "-p", "-n", "/bin/sh"}
 	if !reflect.DeepEqual(gotDefault, wantDefault) {
 		t.Fatalf("BuildEnterArgs default = %v, want %v", gotDefault, wantDefault)
 	}
 
 	gotCustom := runtime.BuildEnterArgs(42, []string{"/usr/local/bin/python3", "-i"})
-	wantCustom := []string{"-t", "42", "-m", "-u", "-i", "-p", "/usr/local/bin/python3", "-i"}
+	wantCustom := []string{"-t", "42", "-m", "-u", "-i", "-p", "-n", "/usr/local/bin/python3", "-i"}
 	if !reflect.DeepEqual(gotCustom, wantCustom) {
 		t.Fatalf("BuildEnterArgs custom = %v, want %v", gotCustom, wantCustom)
 	}

@@ -346,10 +346,13 @@ func resolveOpenCommand(name string, extra []string) []string {
 	return []string{"/bin/sh"}
 }
 
-func buildSpawnLine(name, pkg string, command []string) string {
+func buildSpawnLine(name, pkg, netMode string, command []string) string {
 	parts := []string{"spawn", name}
 	if pkg != "" {
 		parts = append(parts, "pkg="+pkg)
+	}
+	if netMode != "" {
+		parts = append(parts, "net="+netMode)
 	}
 	quoted := make([]string, len(command))
 	for i, c := range command {
@@ -417,11 +420,15 @@ func cmdOpen(args []string) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	sock := fs.String("sock", "/tmp/planb.sock", "9P2000 Unix socket path")
 	pkg := fs.String("pkg", "", "optional store package name for new universe")
+	netMode := fs.String("net", "none", "network mode: none (isolated CLONE_NEWNET) or host")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *netMode != "none" && *netMode != "host" {
+		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
+	}
 	if fs.NArg() < 1 {
-		return fmt.Errorf("usage: planb open [--sock path] [--pkg name] <universe-or-bin> [-- cmd...]")
+		return fmt.Errorf("usage: planb open [--sock path] [--pkg name] [--net none|host] <universe-or-bin> [-- cmd...]")
 	}
 
 	rawTarget := strings.TrimRight(fs.Arg(0), "/")
@@ -450,7 +457,7 @@ func cmdOpen(args []string) error {
 		statusPath := filepath.Join(localDir, "status")
 		if waitNeedSpawn(func() ([]byte, error) { return os.ReadFile(statusPath) }) {
 			cmd := resolveOpenCommand(shortName, extra)
-			line := buildSpawnLine(shortName, *pkg, cmd)
+			line := buildSpawnLine(shortName, *pkg, *netMode, cmd)
 			if err := os.WriteFile(universeLocalPath(parentCtl), []byte(line), 0666); err != nil {
 				return err
 			}
@@ -486,7 +493,7 @@ func cmdOpen(args []string) error {
 	}
 	if waitNeedSpawn(func() ([]byte, error) { return ctrlCli.ReadFile(target + "/status") }) {
 		cmd := resolveOpenCommand(shortName, extra)
-		line := buildSpawnLine(shortName, *pkg, cmd)
+		line := buildSpawnLine(shortName, *pkg, *netMode, cmd)
 		if werr := ctrlCli.WriteFile(parentCtl, []byte(line)); werr != nil {
 			_ = ctrlCli.Close()
 			return werr
@@ -570,8 +577,9 @@ func cmdInitChild(args []string) error {
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
 	uniSock := fs.String("universe-sock", "", "scoped 9P2000 Unix socket mounted at /universe")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
+	netMode := fs.String("net", "none", "network namespace mode (none or host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, *selfBin, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *uniSock, *selfBin, *netMode, fs.Args())
 }

@@ -41,6 +41,7 @@ type Spec struct {
 	Command    []string
 	RootFS     string
 	Package    string
+	NetMode    string
 	CgroupPath string
 	Self       *Universe
 }
@@ -70,6 +71,7 @@ type Universe struct {
 	command  []string
 	rootFS   string
 	pkg      string
+	netMode  string
 	parent   *Universe
 	children map[string]*Universe
 	services map[string]string
@@ -197,6 +199,12 @@ func (u *Universe) Package() string {
 	return u.pkg
 }
 
+func (u *Universe) NetMode() string {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.netMode
+}
+
 func (u *Universe) Command() []string {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
@@ -301,6 +309,7 @@ func (u *Universe) SpawnChild(spec Spec) (*Universe, error) {
 		command:  cmdCopy,
 		rootFS:   spec.RootFS,
 		pkg:      spec.Package,
+		netMode:  spec.NetMode,
 		parent:   u,
 		children: make(map[string]*Universe),
 		services: make(map[string]string),
@@ -387,6 +396,7 @@ func (u *Universe) Status() string {
 	cmd := strings.Join(u.command, " ")
 	rootFS := u.rootFS
 	pkg := u.pkg
+	netMode := u.netMode
 	childCount := len(u.children)
 	proc := u.proc
 	pid := 0
@@ -409,6 +419,9 @@ func (u *Universe) Status() string {
 	}
 	if pkg != "" {
 		fmt.Fprintf(&sb, "pkg=%s\n", pkg)
+	}
+	if netMode != "" {
+		fmt.Fprintf(&sb, "net=%s\n", netMode)
 	}
 	if cmd != "" {
 		fmt.Fprintf(&sb, "cmd=%s\n", cmd)
@@ -445,7 +458,7 @@ func ParseStatusPID(status string) (int, error) {
 }
 
 // ExecCtl parses and executes a Plan 9 control command written to /ctl:
-//   - spawn <name> [pkg=<name>] [rootfs=<path>] [cmd=<exec args...>]
+//   - spawn <name> [pkg=<name>] [rootfs=<path>] [net=none|host] [cmd=<exec args...>]
 //   - kill
 func (u *Universe) ExecCtl(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
@@ -480,6 +493,12 @@ func (u *Universe) ExecCtl(line string) (string, error) {
 				spec.Package = strings.TrimPrefix(tok, "pkg=")
 			case strings.HasPrefix(tok, "rootfs="):
 				spec.RootFS = strings.TrimPrefix(tok, "rootfs=")
+			case strings.HasPrefix(tok, "net="):
+				mode := strings.TrimPrefix(tok, "net=")
+				if mode != "none" && mode != "host" {
+					return "", fmt.Errorf("%w: invalid net mode %q", ErrInvalidCommand, mode)
+				}
+				spec.NetMode = mode
 			case strings.HasPrefix(tok, "cmd="):
 				first := strings.TrimPrefix(tok, "cmd=")
 				if first != "" {

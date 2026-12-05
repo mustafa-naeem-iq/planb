@@ -356,3 +356,43 @@ func TestUniverseConsoleDoneAndMarkStoppedKill(t *testing.T) {
 		t.Fatalf("expected app2 removed from root after MarkStopped + Kill")
 	}
 }
+
+func TestExecCtlNetMode(t *testing.T) {
+	spawner := newFakeSpawner()
+	root, err := universe.NewRoot("root", spawner)
+	if err != nil {
+		t.Fatalf("NewRoot failed: %v", err)
+	}
+
+	if _, err := root.ExecCtl(`spawn web net=host cmd=/bin/sh`); err != nil {
+		t.Fatalf("ExecCtl net=host failed: %v", err)
+	}
+	web, ok := root.Child("web")
+	if !ok {
+		t.Fatalf("expected child 'web' to exist")
+	}
+	if web.NetMode() != "host" {
+		t.Fatalf("web.NetMode() = %q, want host", web.NetMode())
+	}
+	if !strings.Contains(web.Status(), "net=host\n") {
+		t.Fatalf("web.Status() missing net=host:\n%s", web.Status())
+	}
+
+	if _, err := root.ExecCtl(`spawn box net=none cmd=/bin/sh`); err != nil {
+		t.Fatalf("ExecCtl net=none failed: %v", err)
+	}
+	box, ok := root.Child("box")
+	if !ok {
+		t.Fatalf("expected child 'box' to exist")
+	}
+	if box.NetMode() != "none" {
+		t.Fatalf("box.NetMode() = %q, want none", box.NetMode())
+	}
+	if !strings.Contains(box.Status(), "net=none\n") {
+		t.Fatalf("box.Status() missing net=none:\n%s", box.Status())
+	}
+
+	if _, err := root.ExecCtl(`spawn bad net=bridge cmd=/bin/sh`); !errors.Is(err, universe.ErrInvalidCommand) {
+		t.Fatalf("expected ErrInvalidCommand for net=bridge, got %v", err)
+	}
+}

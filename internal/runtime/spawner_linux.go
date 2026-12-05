@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,7 +205,12 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 		CleanupOverlay(overlayBase)
 	}
 
-	args := []string{"init-child", "--name", spec.Name}
+	netMode := spec.NetMode
+	if netMode == "" {
+		netMode = "none"
+	}
+
+	args := []string{"init-child", "--name", spec.Name, "--net", netMode}
 	if spec.RootFS != "" {
 		args = append(args, "--rootfs", spec.RootFS)
 	}
@@ -229,6 +235,9 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	cmd.Stderr = slave
 
 	flags := uintptr(syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC)
+	if netMode != "host" {
+		flags |= syscall.CLONE_NEWNET
+	}
 	attr := &syscall.SysProcAttr{
 		Cloneflags: flags,
 		Setsid:     true,
@@ -315,9 +324,13 @@ func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin, netMode string, command []string) error {
+	goruntime.LockOSThread()
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
+	}
+	if netMode == "" {
+		netMode = "none"
 	}
 	if err := syscall.Sethostname([]byte(name)); err != nil {
 		return fmt.Errorf("init-child: sethostname: %w", err)
@@ -348,7 +361,9 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, com
 		if err := injectPlanBBinary(rootFS, selfBin); err != nil {
 			return fmt.Errorf("init-child: inject /bin/planb: %w", err)
 		}
-		copyHostDNS(rootFS)
+		if netMode == "host" {
+			copyHostDNS(rootFS)
+		}
 		if uniSock != "" {
 			uniDir := filepath.Join(rootFS, "universe")
 			if err := os.MkdirAll(uniDir, 0755); err != nil {
@@ -374,11 +389,21 @@ func InitChild(name, rootFS, pkgLower, overlayBase, uniSock, selfBin string, com
 		_ = syscall.Mount("proc", "/proc", "proc", 0, "")
 	}
 
+	if netMode != "host" {
+		if err := bringUpLoopback(); err != nil {
+			return fmt.Errorf("init-child: loopback: %w", err)
+		}
+	}
+
 	binPath, err := exec.LookPath(command[0])
 	if err != nil {
 		return fmt.Errorf("init-child: lookpath %q: %w", command[0], err)
 	}
-	return syscall.Exec(binPath, command, os.Environ())
+	env := os.Environ()
+	if err := applySandbox(); err != nil {
+		return fmt.Errorf("init-child: sandbox: %w", err)
+	}
+	return syscall.Exec(binPath, command, env)
 }
 
 // Enter attaches an interactive or one-shot command inside the target PID's Linux namespaces.
