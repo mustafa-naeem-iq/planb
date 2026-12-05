@@ -46,4 +46,7 @@ planb open nano
 mkdir my-app && cd my-app
 sudo ./bin/planb-linux-arm64 init --pkg alpine --net host
 sudo ./bin/planb-linux-arm64 open .
+
+# Pack any Universe / project into one standalone self-booting executable
+sudo ./bin/planb-linux-arm64 pack . -o ./myapp-bin -- /app/myapp
 ```

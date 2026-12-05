@@ -42,7 +42,9 @@ type Spec struct {
 	Command    []string
 	RootFS     string
 	Package    string
+	LowerDir   string
 	UpperDir   string
+	WorkDir    string
 	NetMode    string
 	CgroupPath string
 	Self       *Universe

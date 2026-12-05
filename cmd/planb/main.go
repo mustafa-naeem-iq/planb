@@ -17,19 +17,36 @@ import (
 	"time"
 
 	"planb/internal/fs9p"
+	"planb/internal/pack"
 	"planb/internal/pkg"
 	"planb/internal/runtime"
 	"planb/internal/universe"
 )
 
 const (
-	defaultSrvPath = "/srv/planb"
-	defaultPkgDir  = "/var/db/planb/pkg"
-	defaultRunDir  = "/var/run/planb"
-	defaultUniMnt  = "/mnt/u"
+	defaultSrvPath  = "/srv/planb"
+	defaultPkgDir   = "/var/db/planb/pkg"
+	defaultCacheDir = "/var/db/planb/cache"
+	defaultRunDir   = "/var/run/planb"
+	defaultUniMnt   = "/mnt/u"
 )
 
 func main() {
+	if (len(os.Args) < 2 || os.Args[1] != "init-child") && filepath.Base(os.Args[0]) != "planb" {
+		if exe, err := os.Executable(); err == nil {
+			if info, ok, ierr := pack.Inspect(exe); ierr != nil {
+				fmt.Fprintf(os.Stderr, "planb: %v\n", ierr)
+				os.Exit(1)
+			} else if ok {
+				if rerr := runPackedBinary(exe, info, os.Args[1:]); rerr != nil {
+					fmt.Fprintf(os.Stderr, "%s: %v\n", filepath.Base(os.Args[0]), rerr)
+					os.Exit(1)
+				}
+				return
+			}
+		}
+	}
+
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -53,6 +70,8 @@ func main() {
 		err = cmdOpen(os.Args[2:])
 	case "init":
 		err = cmdInit(os.Args[2:])
+	case "pack":
+		err = cmdPack(os.Args[2:])
 	case "enter":
 		err = cmdEnter(os.Args[2:])
 	case "init-child":
@@ -76,6 +95,7 @@ Usage:
   planb pull  [--pkgdir /var/db/planb/pkg] [--as <name>] [--arch <arm64|amd64>] <image-ref>
   planb pkg   [--pkgdir /var/db/planb/pkg]
   planb init  [--pkg alpine] [--net none|host] [--name <name>] [dir]
+  planb pack  [-o <out>] [--pkg <name>] [--pkgdir /var/db/planb/pkg] [--net none|host] [--stub <bin>] [--name <name>] [dir] [-- cmd...]
   planb ls    [--srv /srv/planb] <path>
   planb cat   [--srv /srv/planb] <path>
   planb write [--srv /srv/planb] <path> <text...>
@@ -727,11 +747,196 @@ func cmdInitChild(args []string) error {
 	overlayBase := fs.String("overlay-base", "", "per-universe overlayfs scratch directory")
 	upperDir := fs.String("upper", "", "persistent overlayfs upperdir")
 	overlayWork := fs.String("overlay-work", "", "optional same-mount overlayfs workdir")
+	chdir := fs.String("chdir", "", "optional working directory inside child universe")
 	uniSock := fs.String("u-srv", "", "scoped 9P2000 Unix socket mounted at /mnt/u")
 	selfBin := fs.String("self-bin", "", "host planb binary path to bind-mount at /bin/planb")
 	netMode := fs.String("net", "none", "network namespace mode (none or host)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *overlayWork, *uniSock, *selfBin, *netMode, fs.Args())
+	return runtime.InitChild(*name, *rootFS, *pkgLower, *overlayBase, *upperDir, *overlayWork, *chdir, *uniSock, *selfBin, *netMode, fs.Args())
+}
+
+func splitPackArgs(args []string) ([]string, []string) {
+	rawHead := args
+	var cmdTail []string
+	for i, a := range args {
+		if a == "--" {
+			rawHead = args[:i]
+			cmdTail = args[i+1:]
+			break
+		}
+	}
+	var flagArgs, posArgs []string
+	for i := 0; i < len(rawHead); i++ {
+		a := rawHead[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && i+1 < len(rawHead) {
+				i++
+				flagArgs = append(flagArgs, rawHead[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	return append(flagArgs, posArgs...), cmdTail
+}
+
+func cmdPack(args []string) error {
+	parseArgs, cmdTail := splitPackArgs(args)
+
+	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
+	outPath := fs.String("o", "", "output packed binary path")
+	pkgName := fs.String("pkg", "", "base package name from database")
+	pkgDir := fs.String("pkgdir", defaultPkgDir, "hermetic package database directory")
+	netMode := fs.String("net", "none", "default network mode for packed binary (none or host)")
+	stubPath := fs.String("stub", "", "planb stub binary path (defaults to current executable)")
+	name := fs.String("name", "", "packed universe name")
+	if err := fs.Parse(parseArgs); err != nil {
+		return err
+	}
+
+	var upperDir, workDir string
+	if fs.NArg() > 0 {
+		dir := fs.Arg(0)
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		if cfg, err := loadProjectConfig(absDir); err == nil {
+			upperDir = cfg.Dir
+			if !flagProvided(fs, "name") {
+				*name = cfg.Name
+			}
+			if !flagProvided(fs, "pkg") {
+				*pkgName = cfg.Pkg
+			}
+			if !flagProvided(fs, "net") {
+				*netMode = cfg.Net
+			}
+		} else {
+			upperDir = absDir
+			if !flagProvided(fs, "name") {
+				*name = filepath.Base(absDir)
+			}
+		}
+		if info, err := os.Stat(filepath.Join(upperDir, "app")); err == nil && info.IsDir() {
+			workDir = "/app"
+		}
+	}
+
+	if *name == "" {
+		*name = *pkgName
+	}
+	if *name == "" {
+		return fmt.Errorf("usage: planb pack [-o out] [--pkg name] [--net none|host] [dir] [-- cmd...]")
+	}
+	if *netMode != "none" && *netMode != "host" {
+		return fmt.Errorf("invalid --net %q (want none or host)", *netMode)
+	}
+
+	var lowerDir string
+	if *pkgName != "" {
+		db, err := pkg.New(*pkgDir)
+		if err != nil {
+			return err
+		}
+		lowerDir, err = db.Path(*pkgName)
+		if err != nil {
+			return err
+		}
+	}
+	if lowerDir == "" && upperDir == "" {
+		return fmt.Errorf("pack requires a project directory or --pkg")
+	}
+
+	stub := *stubPath
+	if stub == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			exe = resolved
+		}
+		stub = exe
+	}
+
+	out := *outPath
+	if out == "" {
+		out = "./" + *name
+	}
+	cmd := cmdTail
+	if len(cmd) == 0 {
+		cmd = []string{"/bin/sh"}
+	}
+
+	err := pack.Pack(out, stub, lowerDir, upperDir, pack.Manifest{
+		Name:    *name,
+		Net:     *netMode,
+		WorkDir: workDir,
+		Command: cmd,
+	})
+	if err != nil {
+		return err
+	}
+
+	info, _, ierr := pack.Inspect(out)
+	st, _ := os.Stat(out)
+	var size int64
+	if st != nil {
+		size = st.Size()
+	}
+	shortHash := ""
+	if ierr == nil && len(info.Manifest.SHA256) >= 12 {
+		shortHash = info.Manifest.SHA256[:12]
+	}
+	fmt.Printf("packed %s (%s, sha256=%s, cmd=%s)\n",
+		out, universe.FormatBytes(uint64(size)), shortHash, strings.Join(cmd, " "))
+	return nil
+}
+
+func runPackedBinary(exe string, info pack.BundleInfo, extraArgs []string) error {
+	cacheDir, err := pack.ExtractCached(exe, info, defaultCacheDir)
+	if err != nil {
+		return err
+	}
+
+	cmd := append([]string(nil), info.Manifest.Command...)
+	if os.Getenv("PLANB_SHELL") == "1" {
+		cmd = []string{"/bin/sh"}
+	} else {
+		cmd = append(cmd, extraArgs...)
+	}
+	if len(cmd) == 0 {
+		cmd = []string{"/bin/sh"}
+	}
+
+	spawner, err := runtime.NewLinuxSpawner("", defaultPkgDir, defaultRunDir, false)
+	if err != nil {
+		return err
+	}
+	root, err := universe.NewRoot("root", spawner)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Kill() }()
+
+	child, err := root.SpawnChild(universe.Spec{
+		Name:     info.Manifest.Name,
+		LowerDir: cacheDir,
+		NetMode:  info.Manifest.Net,
+		WorkDir:  info.Manifest.WorkDir,
+		Command:  cmd,
+	})
+	if err != nil {
+		return err
+	}
+
+	cons := child.Console()
+	if cons == nil {
+		return nil
+	}
+	return streamConsole(cons, cons)
 }

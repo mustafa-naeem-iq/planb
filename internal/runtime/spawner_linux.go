@@ -147,7 +147,9 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	}
 
 	var lowers []string
-	if spec.Package != "" {
+	if spec.LowerDir != "" {
+		lowers = []string{spec.LowerDir}
+	} else if spec.Package != "" {
 		db, err := pkg.New(s.PkgDir)
 		if err != nil {
 			return nil, err
@@ -253,6 +255,9 @@ func (s *LinuxSpawner) Spawn(spec universe.Spec) (universe.Process, error) {
 	}
 	if extraWorkDir != "" {
 		args = append(args, "--overlay-work", extraWorkDir)
+	}
+	if spec.WorkDir != "" {
+		args = append(args, "--chdir", spec.WorkDir)
 	}
 	if uniSock != "" {
 		args = append(args, "--u-srv", uniSock)
@@ -363,7 +368,7 @@ func (s *LinuxSpawner) Usage(cgroupPath string) (universe.Usage, error) {
 }
 
 // InitChild executes inside the freshly cloned Linux namespaces before exec'ing the target binary.
-func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, uniSock, selfBin, netMode string, command []string) error {
+func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, chdir, uniSock, selfBin, netMode string, command []string) error {
 	goruntime.LockOSThread()
 	if len(command) == 0 {
 		return fmt.Errorf("init-child: missing target command")
@@ -421,7 +426,9 @@ func InitChild(name, rootFS, pkgLower, overlayBase, upperDir, overlayWork, uniSo
 		if err := pivotInto(rootFS); err != nil {
 			return fmt.Errorf("init-child: pivot_root: %w", err)
 		}
-		if upperDir != "" {
+		if chdir != "" {
+			_ = os.Chdir(chdir)
+		} else if upperDir != "" {
 			if info, err := os.Stat("/app"); err == nil && info.IsDir() {
 				_ = os.Chdir("/app")
 			}
